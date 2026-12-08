@@ -17,6 +17,12 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
 #side{overflow:auto}
 #side .err{color:#ffd8cf}
 #side .btn.ghost{color:inherit}
+ .list-tools{display:flex;align-items:center;gap:8px;white-space:nowrap}
+ .list-footer{display:grid;justify-items:center;padding:0 16px 16px}
+ .list-footer #list-status{margin:6px 0;text-align:center}
+ .list-footer #list-status:empty{margin:0}
+ .list-body{min-height:0}
+#refresh-list{padding:0 10px}
 @media(max-width:900px){
   #app{grid-template-columns:220px minmax(0,1fr)}
   #list{grid-column:2}
@@ -50,8 +56,12 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
 <div class="err" id="le" role="alert" aria-live="polite"></div><button class="btn" id="login-btn" disabled>Đăng nhập</button></form></div>
  <main id="app">
  <div id="notice" role="status" aria-live="polite" style="display:none;position:fixed;z-index:10;left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(560px,calc(100vw - 32px));padding:14px 18px;background:#fff4d6;color:#684b00;border:1px solid #e7d08b;border-radius:10px;box-shadow:0 8px 28px #15241b33"></div>
- <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><button class="btn ghost" id="logout">Đăng xuất</button><div class="folder-list" id="fl"></div></nav>
- <section id="list" aria-label="Danh sách thư"><header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><span class="count" id="list-count"></span></header><div class="list-body" id="list-body" tabindex="-1"></div></section>
+ <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><button class="btn ghost" id="logout">Đăng xuất</button><div class="folder-list" id="fl"></div><button class="btn ghost" id="clear-device-cache" type="button">Xóa bộ nhớ đệm trên máy</button></nav>
+ <section id="list" aria-label="Danh sách thư">
+  <header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><div class="list-tools"><span class="count" id="list-count"></span><button class="btn ghost" id="refresh-list" type="button" aria-label="Làm mới" title="Làm mới">↻</button></div></header>
+  <div class="list-body" id="list-body" tabindex="-1"></div>
+  <footer class="list-footer"><p id="list-status" class="meta" role="status"></p><button class="btn ghost" id="load-older" type="button" hidden>Tải thư cũ hơn</button></footer>
+ </section>
 <section id="read" aria-live="polite"><div class="read-top"><button class="btn ghost mobile-only" id="back">← Danh sách</button><div class="read-actions"><button class="btn" id="rp" disabled>Trả lời</button><button class="btn ghost" id="dl" disabled>Xóa</button></div></div><div class="read-empty"><h2>Chào mừng bạn</h2><p>Chọn một thư để đọc.</p></div></section>
 </main>
 <dialog id="dlg"><form id="cf"><h1 class="modal-title">Thư mới</h1><label>Đến<input id="to" type="email" placeholder="email@example.com" required></label><label>Tiêu đề<input id="su" placeholder="Tiêu đề"></label><label>Nội dung<textarea id="bo" rows="10" placeholder="Viết nội dung thư…"></textarea></label><div class="err" id="ce" role="alert"></div><div class="dialog-actions"><button type="button" class="btn ghost" id="cc">Hủy</button><button class="btn" id="send-btn">Gửi thư</button></div></form></dialog>
@@ -72,10 +82,57 @@ let messageAbort = null;
 let deletingMessage = null;
 let sendPending = false;
 let authGeneration = 0;
+let foldersRequest = 0;
+let activeList = null;
+let listBusy = false;
+let deviceStorageKey = '';
+let deviceEntries = new Map();
+let cacheRevision = 0;
+const folderMaxAge = 5 * 60_000;
+const listMaxAge = 60_000;
+const deviceMaxAge = 7 * 24 * 60 * 60_000;
+const cachedMessageLimit = 300;
+const listCacheKey = name => `list:${name}`;
+
+function restoreDeviceCache(cacheId) {
+  if (typeof cacheId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(cacheId)) return;
+  deviceStorageKey = `gaia-mail:metadata:v1:${cacheId}`;
+  try {
+    const entries = JSON.parse(localStorage.getItem(deviceStorageKey));
+    if (Array.isArray(entries)) {
+      deviceEntries = new Map(entries.filter(entry => Array.isArray(entry) && typeof entry[0] === 'string'));
+    }
+  } catch { /* storage may be unavailable */ }
+}
+
+function cachedEntry(key) {
+  const entry = deviceEntries.get(key);
+  const age = Date.now() - entry?.savedAt;
+  if (Number.isFinite(entry?.savedAt) && age >= 0 && age < deviceMaxAge) return entry;
+  deviceEntries.delete(key);
+}
+
+function persistDeviceEntries() {
+  if (!deviceStorageKey) return;
+  try { localStorage.setItem(deviceStorageKey, JSON.stringify([...deviceEntries])); }
+  catch { /* storage may be disabled or full */ }
+}
+
+function rememberEntry(key, value, savedAt = Date.now()) {
+  deviceEntries.delete(key);
+  deviceEntries.set(key, { value, savedAt });
+  const lists = [...deviceEntries.keys()].filter(name => name.startsWith('list:'));
+  for (const old of lists.slice(0, -8)) deviceEntries.delete(old);
+  persistDeviceEntries();
+}
+
+function forgetEntry(key) {
+  if (deviceEntries.delete(key)) persistDeviceEntries();
+}
 
 async function api(path, body, signal) {
   const requestGeneration = authGeneration;
-  const init = {signal};
+  const init = {signal, credentials:'same-origin', cache:'no-store'};
   if (body) {
     init.method = 'POST';
     init.headers = {'Content-Type':'application/json'};
@@ -88,7 +145,9 @@ async function api(path, body, signal) {
     if (response.status === 401 && path !== 'login' && path !== 'session' && requestGeneration === authGeneration) {
       expireLogin(message);
     }
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
   }
   return response.json();
 }
@@ -107,11 +166,17 @@ function expireLogin(message = '') {
   setBusy($('#cc'), false);
   $('#list-body').innerHTML = '';
   $('#list-count').textContent = '';
+  $('#list-status').textContent = '';
+  $('#load-older').hidden = true;
   $('#fl').innerHTML = '';
   $('#list-title').textContent = 'Hộp thư đến';
   $('#app').classList.remove('reading', 'folders-open');
   folder = 'INBOX';
   foldersCache = [];
+  activeList = null;
+  listBusy = false;
+  deviceStorageKey = '';
+  deviceEntries.clear();
   resetReader();
   $('#cf').reset();
   $('#ce').textContent = '';
@@ -124,13 +189,14 @@ function expireLogin(message = '') {
   $('#pin').focus();
 }
 
-function showMailbox() {
+function showMailbox({ cacheId } = {}) {
   authGeneration++;
+  restoreDeviceCache(cacheId);
   $('#login').style.display = 'none';
   $('#app').style.display = 'grid';
-  focusListOrToggle();
   folders();
   load();
+  focusListOrToggle();
 }
 
 function setBusy(element, busy) {
@@ -170,20 +236,30 @@ function resetReader() {
 
 function renderFolderError() {
   $('#fl').innerHTML = `<div class="err" style="padding:8px 10px" role="alert">Không tải được thư mục.<br><button class="btn ghost" id="retry-folders" type="button">Thử lại</button></div>`;
-  $('#retry-folders').onclick = folders;
+  $('#retry-folders').onclick = () => folders(true);
 }
 
-async function folders() {
+async function folders(refresh = false) {
   const generation = authGeneration;
-  $('#fl').innerHTML = '<span class="meta" style="padding:8px 10px;color:#d5e4da">Đang tải thư mục…</span>';
+  const request = ++foldersRequest;
+  const revision = cacheRevision;
+  const cached = cachedEntry('folders');
+  if (!refresh && Array.isArray(cached?.value) && cached.value.every(name => typeof name === 'string')) {
+    foldersCache = cached.value;
+    renderFolders();
+    if (Date.now() - cached.savedAt < folderMaxAge) return;
+  }
+  if (!foldersCache.length) {
+    $('#fl').innerHTML = '<span class="meta" style="padding:8px 10px;color:#d5e4da">Đang tải thư mục…</span>';
+  }
   try {
     const result = await api('folders');
-    if (generation !== authGeneration) return;
+    if (generation !== authGeneration || request !== foldersRequest) return;
     foldersCache = result;
+    if (revision === cacheRevision) rememberEntry('folders', result);
     renderFolders();
   } catch {
-    if (generation !== authGeneration) return;
-    renderFolderError();
+    if (generation === authGeneration && request === foldersRequest && !foldersCache.length) renderFolderError();
   }
 }
 
@@ -201,27 +277,151 @@ function updateFolderSelection() {
   }
 }
 
-async function load() {
+function messageRows(items) {
+  return items.map(message =>
+    `<article class="it${message.seen ? '' : ' new'}${cur?.folder === folder && cur.uid === message.uid ? ' on' : ''}" tabindex="0" role="button" data-u="${message.uid}">
+      <div class="a"><span class="n">${esc(message.from.replace(/<.*>/,'').trim() || message.from)}</span><span class="meta date">${fmt(message.date)}</span></div>
+      <div class="s">${esc(message.subject)}</div>
+    </article>`).join('');
+}
+
+function updateListControls() {
+  const older = $('#load-older');
+  older.hidden = !activeList?.nextBefore;
+  setBusy(older, listBusy);
+  $('#list-count').textContent = activeList ? `${activeList.items.length}/${activeList.total} thư` : '';
+}
+
+function renderList(result, savedAt = Date.now()) {
+  activeList = { ...result, folder, savedAt };
+  const focused = document.activeElement?.closest('.it')?.dataset.u;
+  const body = $('#list-body');
+  if (result.items.length) body.innerHTML = messageRows(result.items);
+  else body.innerHTML = '<p class="meta" style="padding:22px">Thư mục trống.</p>';
+  if (focused) body.querySelector(`[data-u="${focused}"]`)?.focus({ preventScroll: true });
+  updateListControls();
+}
+
+function validListSnapshot(entry) {
+  const result = entry?.value;
+  return Number.isSafeInteger(result?.total) && typeof result.uidValidity === 'string' &&
+    (result.nextBefore === null || Number.isSafeInteger(result.nextBefore)) &&
+    Array.isArray(result.items) && result.items.length <= cachedMessageLimit && result.items.every(item =>
+      Number.isSafeInteger(item?.uid) && typeof item.from === 'string' &&
+      (!item.date || Number.isFinite(new Date(item.date).getTime())));
+}
+
+function rememberList(key, { items, total, uidValidity, nextBefore }, savedAt = Date.now()) {
+  if (!uidValidity) return;
+  const limited = items.slice(0, cachedMessageLimit);
+  const cursor = limited.length < items.length ? limited[limited.length - 1].uid : nextBefore;
+  rememberEntry(key, { items: limited, total, uidValidity, nextBefore: cursor }, savedAt);
+}
+
+function keepCachedOlder(result, cached) {
+  if (!validListSnapshot(cached)) return result;
+  const previous = cached.value;
+  if (result.uidValidity !== previous.uidValidity || result.total !== previous.total ||
+      previous.items.length <= result.items.length || !result.items.length ||
+      !result.items.every((item, index) => item.uid === previous.items[index].uid)) return result;
+  return {
+    ...result,
+    items: result.items.concat(previous.items.slice(result.items.length)),
+    nextBefore: previous.nextBefore,
+  };
+}
+
+async function load(refresh = false) {
   const generation = authGeneration;
   const request = ++listRequest;
-  if (listAbort) listAbort.abort();
+  const revision = cacheRevision;
+  const targetFolder = folder;
+  const key = listCacheKey(targetFolder);
+  listAbort?.abort();
   listAbort = new AbortController();
+  listBusy = false;
   $('#list-title').textContent = nice(folder);
-  $('#list-count').textContent = '';
-  $('#list-body').innerHTML = '<p class="meta" style="padding:22px">Đang tải thư…</p>';
+  $('#list-status').textContent = '';
+  if (activeList?.folder !== targetFolder) {
+    activeList = null;
+    $('#list').scrollTop = 0;
+  }
+  const cached = cachedEntry(key);
+  if (!refresh && validListSnapshot(cached)) {
+    renderList(cached.value, cached.savedAt);
+    if (Date.now() - cached.savedAt < listMaxAge) return;
+  }
+  listBusy = true;
+  updateListControls();
+  if (!activeList) {
+    $('#list-body').innerHTML = '<p class="meta" style="padding:22px">Đang tải thư…</p>';
+  } else {
+    $('#list-status').textContent = 'Đang cập nhật danh sách…';
+  }
   try {
-    const result = await api('list?folder=' + encodeURIComponent(folder), null, listAbort.signal);
+    const query = new URLSearchParams({ folder: targetFolder });
+    const result = await api(`list?${query}`, null, listAbort.signal);
     if (request !== listRequest || generation !== authGeneration) return;
-    $('#list-count').textContent = `${result.items.length} thư`;
-    $('#list-body').innerHTML = result.items.length ? result.items.map(message =>
-      `<article class="it${message.seen ? '' : ' new'}" tabindex="0" role="button" data-u="${message.uid}">
-        <div class="a"><span class="n">${esc(message.from.replace(/<.*>/,'').trim() || message.from)}</span><span class="meta date">${fmt(message.date)}</span></div>
-        <div class="s">${esc(message.subject)}</div>
-      </article>`).join('') : '<p class="meta" style="padding:22px">Thư mục trống.</p>';
+    const list = revision === cacheRevision ? keepCachedOlder(result, cachedEntry(key)) : result;
+    if (revision === cacheRevision) rememberList(key, list);
+    $('#list-status').textContent = '';
+    renderList(list);
   } catch (error) {
-    if (error.name !== 'AbortError' && request === listRequest && generation === authGeneration) {
+    if (error.name === 'AbortError' || request !== listRequest || generation !== authGeneration) return;
+    if (activeList) {
+      $('#list-status').textContent = 'Không cập nhật được danh sách. Có thể dùng nút Làm mới để thử lại.';
+    } else {
       $('#list-body').innerHTML = `<div class="err" style="padding:22px" role="alert">Không tải được thư: ${esc(error.message)}<br><button class="btn ghost" id="retry-list" type="button">Thử lại</button></div>`;
-      $('#retry-list').onclick = load;
+      $('#retry-list').onclick = () => load(true);
+    }
+  } finally {
+    if (request === listRequest && generation === authGeneration) {
+      listBusy = false;
+      updateListControls();
+    }
+  }
+}
+
+async function loadOlder() {
+  if (listBusy || !activeList?.nextBefore) return;
+  const current = activeList;
+  const request = ++listRequest;
+  const generation = authGeneration;
+  const revision = cacheRevision;
+  const query = new URLSearchParams({ folder, before: current.nextBefore });
+  if (current.uidValidity) query.set('uidValidity', current.uidValidity);
+  listAbort?.abort();
+  listAbort = new AbortController();
+  const focusOnArrival = document.activeElement === $('#load-older');
+  listBusy = true;
+  updateListControls();
+  $('#list-status').textContent = 'Đang tải thư cũ hơn…';
+  try {
+    const result = await api(`list?${query}`, null, listAbort.signal);
+    if (request !== listRequest || generation !== authGeneration) return;
+    const loaded = new Set(current.items.map(item => item.uid));
+    const older = result.items.filter(item => !loaded.has(item.uid));
+    current.items = current.items.concat(older);
+    current.total = Math.max(current.items.length, result.total);
+    current.nextBefore = result.nextBefore;
+    if (revision === cacheRevision) rememberList(listCacheKey(current.folder), current, current.savedAt);
+    $('#list-body').insertAdjacentHTML('beforeend', messageRows(older));
+    $('#list-status').textContent = current.nextBefore ? '' : 'Đã đến cuối danh sách.';
+    if (focusOnArrival && older.length) {
+      $('#list-body').querySelector(`[data-u="${older[0].uid}"]`)?.focus();
+    }
+  } catch (error) {
+    if (request !== listRequest || generation !== authGeneration || error.name === 'AbortError') return;
+    if (error.status === 409) {
+      forgetEntry(listCacheKey(folder));
+      load(true);
+      return;
+    }
+    $('#list-status').textContent = `Không tải được thư cũ hơn: ${error.message}`;
+  } finally {
+    if (request === listRequest && generation === authGeneration) {
+      listBusy = false;
+      updateListControls();
     }
   }
 }
@@ -230,6 +430,7 @@ async function openMessage(item) {
   const generation = authGeneration;
   const selectedFolder = folder;
   const selectedUid = Number(item.dataset.u);
+  const uidValidity = activeList?.uidValidity;
   if (deletingMessage?.folder === selectedFolder && deletingMessage.uid === selectedUid) return;
   const request = ++messageRequest;
   cur = null;
@@ -244,19 +445,46 @@ async function openMessage(item) {
   $('#dl').disabled = true;
   if ($('#back').getClientRects().length) $('#back').focus();
   try {
-    const message = await api(`message?folder=${encodeURIComponent(selectedFolder)}&uid=${selectedUid}`, null, messageAbort.signal);
+    const query = new URLSearchParams({ folder: selectedFolder, uid: selectedUid });
+    if (uidValidity) query.set('uidValidity', uidValidity);
+    const message = await api(`message?${query}`, null, messageAbort.signal);
     if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) return;
-    cur = {...message, uid:selectedUid, folder:selectedFolder};
-    item.classList.remove('new');
+    if (uidValidity && activeList?.uidValidity !== uidValidity) {
+      $('#read .reader-state').textContent = 'Hộp thư đã thay đổi. Hãy chọn lại thư.';
+      return;
+    }
+    cur = {...message, uid:selectedUid, folder:selectedFolder, uidValidity};
+    const markSeen = row => row.uid === selectedUid ? { ...row, seen: true } : row;
+    if (activeList) activeList.items = activeList.items.map(markSeen);
+    const key = listCacheKey(selectedFolder);
+    const cached = cachedEntry(key);
+    if (validListSnapshot(cached) && cached.value.uidValidity === uidValidity &&
+        cached.value.items.some(row => row.uid === selectedUid && !row.seen)) {
+      const items = cached.value.items.map(markSeen);
+      rememberEntry(key, { ...cached.value, items }, cached.savedAt);
+    }
+    const selectedRow = $('#list-body').querySelector(`[data-u="${selectedUid}"]`);
+    selectedRow?.classList.remove('new');
+    selectedRow?.classList.add('on');
     $('#read').querySelector('.reader-state')?.remove();
     const body = message.html || `<pre style="white-space:pre-wrap;font-family:inherit">${esc(message.text || '')}</pre>`;
+    const imageHint = /<img\b[^>]*\bsrc="https:/i.test(message.html || '')
+      ? '<p class="meta">Nếu ảnh bên ngoài không hiện, nguồn ảnh có thể yêu cầu đăng nhập hoặc không cho phép nhúng.</p>' : '';
     $('#read').insertAdjacentHTML('beforeend',
-      `<h1 class="read-title">${esc(message.subject)}</h1><div class="meta">Từ: ${esc(message.from)}<br>Đến: ${esc(message.to)}<br>${fmt(message.date)}${message.attachments.length ? '<br>Đính kèm: ' + esc(message.attachments.join(', ')) : ''}</div><iframe title="Nội dung thư" sandbox="" referrerpolicy="no-referrer"></iframe>`);
-    $('#read iframe').srcdoc = '<base target="_blank"><body style="font-family:sans-serif;margin:16px;color:#15241b">' + body;
+      `<h1 class="read-title">${esc(message.subject)}</h1><div class="meta">Từ: ${esc(message.from)}<br>Đến: ${esc(message.to)}<br>${fmt(message.date)}${message.attachments.length ? '<br>Đính kèm: ' + esc(message.attachments.join(', ')) : ''}</div>${imageHint}<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>`);
+    $('#read iframe').srcdoc = `<!doctype html><html lang="vi"><head><meta charset="utf-8">
+      <meta name="referrer" content="no-referrer">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+      <style>body{font-family:sans-serif;margin:16px;color:#15241b;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style>
+      </head><body>${body}</body></html>`;
     $('#rp').disabled = false;
     $('#dl').disabled = Boolean(deletingMessage);
   } catch (error) {
     if (error.name !== 'AbortError' && request === messageRequest && generation === authGeneration) {
+      if (error.status === 409 || error.status === 404) {
+        forgetEntry(listCacheKey(selectedFolder));
+        load(true);
+      }
       $('#read').querySelector('.reader-state')?.remove();
       $('#read').insertAdjacentHTML('beforeend', `<p class="err reader-state" role="alert">Không mở được thư: ${esc(error.message)}</p>`);
     }
@@ -272,25 +500,29 @@ async function deleteCurrent() {
   setBusy($('#dl'), true);
   $('#read .delete-error')?.remove();
   try {
-    await api('delete', {folder:target.folder, uid:target.uid});
+    await api('delete', {folder:target.folder, uid:target.uid, uidValidity:target.uidValidity});
     if (generation !== authGeneration) return;
+    forgetEntry(listCacheKey(target.folder));
     if (folder !== target.folder) return;
-    if (cur?.uid === target.uid) {
-      resetReader();
-      const loading = load();
-      showList();
-      await loading;
-      return;
+    if (activeList && activeList.uidValidity === target.uidValidity) {
+      const count = activeList.items.length;
+      activeList.items = activeList.items.filter(item => item.uid !== target.uid);
+      if (activeList.items.length < count) activeList.total = Math.max(activeList.items.length, activeList.total - 1);
+      $('#list-body').querySelector(`[data-u="${target.uid}"]`)?.remove();
+      updateListControls();
     }
-    const row = $('#list-body').querySelector(`[data-u="${target.uid}"]`);
-    if (!row) return;
-    row.remove();
-    const remaining = $('#list-body').querySelectorAll('.it').length;
-    if (remaining) $('#list-count').textContent = `${remaining} thư`;
-    else await load();
+    if (cur?.uid === target.uid && cur.uidValidity === target.uidValidity) {
+      resetReader();
+      showList();
+    }
+    if (listBusy || !activeList?.items.length) await load(true);
   } catch (error) {
     if (generation !== authGeneration) return;
-    if (cur?.folder === target.folder && cur.uid === target.uid) {
+    if (error.status === 409) {
+      forgetEntry(listCacheKey(target.folder));
+      if (folder === target.folder) load(true);
+    }
+    if (cur?.folder === target.folder && cur.uid === target.uid && cur.uidValidity === target.uidValidity) {
       $('#read').insertAdjacentHTML('beforeend', `<p class="err reader-state delete-error" role="alert">Không thể xóa thư: ${esc(error.message)}</p>`);
     }
   } finally {
@@ -319,8 +551,8 @@ $('#lf').onsubmit = async event => {
   setBusy(button, true);
   $('#le').textContent = '';
   try {
-    await api('login', {pin:$('#pin').value});
-    showMailbox();
+    const state = await api('login', {pin:$('#pin').value});
+    showMailbox(state);
   } catch (error) {
     $('#le').textContent = 'Không đăng nhập được: ' + error.message;
     $('#pin').focus();
@@ -333,7 +565,7 @@ $('#lf').onsubmit = async event => {
 (async () => {
   try {
     const state = await api('session');
-    if (state.authenticated) showMailbox();
+    if (state.authenticated) showMailbox(state);
   } catch { /* show PIN form */ }
   finally { setBusy($('#login-btn'), false); }
 })();
@@ -343,6 +575,19 @@ $('#folder-toggle').onclick = () => {
   $('#drawer-close').focus();
 };
 $('#drawer-close').onclick = closeDrawer;
+$('#refresh-list').onclick = () => {
+  folders(true);
+  load(true);
+};
+$('#load-older').onclick = loadOlder;
+$('#clear-device-cache').onclick = () => {
+  cacheRevision++;
+  deviceEntries.clear();
+  try { if (deviceStorageKey) localStorage.removeItem(deviceStorageKey); }
+  catch { /* storage is unavailable */ }
+  $('#notice').textContent = 'Đã xóa bộ nhớ đệm Gaia Mail trên trình duyệt này.';
+  $('#notice').style.display = 'block';
+};
 $('#logout').onclick = async () => {
   const button = $('#logout');
   const generation = authGeneration;
@@ -408,13 +653,14 @@ $('#cf').onsubmit = async event => {
     const result = await api('send', {to:$('#to').value.trim(), subject:$('#su').value, body:$('#bo').value});
     if (generation !== authGeneration) return;
     $('#dlg').close();
+    const sentFolder = result.sentFolder;
+    if (sentFolder) forgetEntry(listCacheKey(sentFolder));
     if (result.saved === false) {
       $('#notice').textContent = 'Thư đã gửi nhưng chưa lưu được trong Đã gửi. Không gửi lại thư này.';
       $('#notice').style.display = 'block';
     } else {
       $('#notice').style.display = 'none';
-      const sentFolder = result.sentFolder;
-      if (sentFolder && folder === sentFolder) load();
+      if (sentFolder && folder === sentFolder) load(true);
     }
   } catch (error) {
     if (generation !== authGeneration) return;

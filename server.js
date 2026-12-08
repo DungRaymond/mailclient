@@ -10,6 +10,7 @@ const HOST = process.env.MAIL_HOST || 'mail.gaiacosmetics.vn';
 const PORT = 3000;
 const creds = process.env.EMAIL_ID && process.env.PRIVATE_EMAIL_PW
   ? { user: process.env.EMAIL_ID, pass: process.env.PRIVATE_EMAIL_PW } : null;
+const cacheId = creds && crypto.createHash('sha256').update(JSON.stringify([HOST, creds.user])).digest('base64url');
 const validPin = pin => typeof pin === 'string' && /^[0-9]{8,16}$/.test(pin);
 const hashPin = pin => crypto.createHash('sha256').update(pin).digest();
 const PIN_HASH = validPin(process.env.EMAIL_LOGIN_PIN) ? hashPin(process.env.EMAIL_LOGIN_PIN) : null;
@@ -23,9 +24,42 @@ const secureCookie = process.env.NODE_ENV === 'production';
 const COOKIE = secureCookie ? '__Host-mail_session' : 'mail_session';
 const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: secureCookie, path: '/' };
 let failedLogins = [];
+const PAGE_SIZE = 30;
+const folderKey = folder => /^inbox$/i.test(folder) ? 'INBOX' : folder;
+const MAX_UID = 0xffffffff;
+const parseUid = value => {
+  const uid = Number(value);
+  return (typeof value === 'string' || typeof value === 'number') &&
+    /^[0-9]+$/.test(String(value)) && uid > 0 && uid <= MAX_UID ? uid : null;
+};
+
+function matchesOrigin(origin, host, protocol) {
+  if (!host) return false;
+  try {
+    const expected = new URL(`${protocol}://${host}`).origin;
+    const source = new URL(origin);
+    return source.origin === expected && source.pathname === '/' &&
+      !source.username && !source.password && !source.search && !source.hash;
+  } catch {
+    return false;
+  }
+}
 
 const app = express();
-app.use('/api', (req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
+app.use('/api', (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  res.vary('Origin');
+  res.vary('Sec-Fetch-Site');
+  const site = req.get('Sec-Fetch-Site');
+  const origin = req.get('Origin');
+  const host = req.get('Host');
+  const protocol = secureCookie || process.env.VERCEL === '1' ? 'https' : req.protocol;
+  if (site === 'cross-site' || site === 'same-site' ||
+      (origin !== undefined && !matchesOrigin(origin, host, protocol))) {
+    return res.status(403).json({ error: 'Chỉ hỗ trợ yêu cầu từ trang Gaia Mail' });
+  }
+  next();
+});
 const fs = require('fs');
 const staticIndex = path.join(__dirname, 'static', 'index.html');
 const rootIndex = path.join(__dirname, 'index.html');
@@ -43,7 +77,15 @@ app.get('/', async (req, res, next) => {
 
 const wrap = fn => async (req, res) => {
   try { res.json(await fn(req)); }
-  catch { res.status(400).json({ error: 'Yêu cầu không thành công' }); }
+  catch (error) {
+    if (error.code === 'MAILBOX_CHANGED') {
+      return res.status(409).json({ error: 'Hộp thư đã thay đổi. Hãy làm mới danh sách.' });
+    }
+    if (error.code === 'MESSAGE_NOT_FOUND') {
+      return res.status(404).json({ error: 'Không tìm thấy thư.' });
+    }
+    res.status(400).json({ error: 'Yêu cầu không thành công' });
+  }
 };
 function sessionToken(req) {
   const pair = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith(COOKIE + '='));
@@ -114,6 +156,46 @@ async function withImap(fn) {
 }
 const fmtAddr = a => (a || []).map(x => `${x.name || ''} <${x.address || ''}>`).join(', ');
 
+function checkUidValidity(mailbox, expected) {
+  const current = mailbox.uidValidity?.toString() ?? null;
+  if (expected != null && expected !== current) {
+    const error = new Error('Mailbox UIDVALIDITY changed');
+    error.code = 'MAILBOX_CHANGED';
+    throw error;
+  }
+  return current;
+}
+
+const messageEnvelope = { uid: true, flags: true, envelope: true };
+const inlineImage = /^data:image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/]+={0,2}$/i;
+const mailHtmlOptions = {
+  allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img', 'font'],
+  allowedAttributes: {
+    a: ['href', 'name', 'target', 'rel'],
+    img: ['src', 'alt', 'width', 'height'],
+    '*': ['style'],
+  },
+  allowedSchemes: ['http', 'https', 'mailto'],
+  allowedSchemesByTag: { img: ['https', 'data'] },
+  transformTags: {
+    a: (tagName, attribs) => ({
+      tagName,
+      attribs: { ...attribs, target: '_blank', rel: 'noopener noreferrer' },
+    }),
+    img: (tagName, attribs) => {
+      const source = attribs.src?.trim();
+      if (source && /^(?:https?:)?\/\//i.test(source)) {
+        attribs.src = /^\/\//.test(source) ? `https:${source}` : source.replace(/^http:/i, 'https:');
+      } else if (source && inlineImage.test(source)) {
+        attribs.src = source;
+      } else {
+        delete attribs.src;
+      }
+      return { tagName, attribs };
+    },
+  },
+};
+
 function sentFolderFromList(folders) {
   const usable = folders.filter(f => {
     const flags = new Set([...(f.flags || [])].map(x => String(x).toLowerCase()));
@@ -152,59 +234,89 @@ app.post('/api/login', express.json({ limit: '1kb' }), async (req, res) => {
   }
   failedLogins = [];
   issueSession(req, res);
-  res.json({ ok: true });
+  res.json({ ok: true, cacheId });
 });
 
 app.use('/api', requireSession, express.json({ limit: '2mb' }));
-app.get('/api/session', (req, res) => res.json({ authenticated: true }));
+app.get('/api/session', (req, res) => res.json({ authenticated: true, cacheId }));
 app.post('/api/logout', (req, res) => {
   sessions.delete(sessionToken(req));
   res.clearCookie(COOKIE, cookieOptions);
   res.json({ ok: true });
 });
 
-app.get('/api/folders', wrap(() => withImap(async c => (await c.list()).map(f => f.path))));
+app.get('/api/folders', wrap(() => withImap(async client => (await client.list()).map(folder => folder.path))));
 
-app.get('/api/list', wrap(req => withImap(async c => {
-  const folder = req.query.folder || 'INBOX';
-  const page = Number(req.query.page || 0);
+async function readList(c, folder, page, before, expectedValidity) {
   const lock = await c.getMailboxLock(folder);
   try {
     const total = c.mailbox.exists;
-    const end = total - page * 30;
-    if (end < 1) return { total, items: [] };
-    const start = Math.max(1, end - 29);
-    const items = [];
-    for await (const m of c.fetch(`${start}:${end}`, { uid: true, flags: true, envelope: true })) {
-      items.push({
-        uid: m.uid,
-        seen: m.flags.has('\\Seen'),
-        from: fmtAddr(m.envelope.from),
-        subject: m.envelope.subject || '(không có tiêu đề)',
-        date: m.envelope.date
-      });
+    const uidValidity = checkUidValidity(c.mailbox, expectedValidity);
+    let messages;
+    let hasOlder;
+    if (before !== null) {
+      const uids = total && before > 1 ? await c.search({ uid: `1:${before - 1}` }, { uid: true }) : [];
+      if (!Array.isArray(uids)) throw new Error('IMAP UID search failed');
+      uids.sort((a, b) => a - b);
+      hasOlder = uids.length > PAGE_SIZE;
+      if (uids.length) messages = c.fetch(uids.slice(-PAGE_SIZE), messageEnvelope, { uid: true });
+    } else {
+      const end = total - page * PAGE_SIZE;
+      if (end >= 1) {
+        const start = Math.max(1, end - PAGE_SIZE + 1);
+        hasOlder = start > 1;
+        messages = c.fetch(`${start}:${end}`, messageEnvelope);
+      }
     }
-    return { total, items: items.reverse() };
+    const items = [];
+    if (messages) {
+      for await (const message of messages) {
+        items.push({
+          uid: message.uid,
+          seen: message.flags.has('\\Seen'),
+          from: fmtAddr(message.envelope?.from),
+          subject: message.envelope?.subject || '(không có tiêu đề)',
+          date: message.envelope?.date,
+        });
+      }
+    }
+    items.sort((a, b) => b.uid - a.uid);
+    const nextBefore = hasOlder && items.length ? items[items.length - 1].uid : null;
+    return { total, uidValidity, nextBefore, items };
   } finally { lock.release(); }
-})));
+}
+
+app.get('/api/list', wrap(req => {
+  const folder = req.query.folder || 'INBOX';
+  const page = Number(req.query.page || 0);
+  const before = parseUid(req.query.before);
+  if (typeof folder !== 'string' || !Number.isSafeInteger(page) || page < 0 ||
+      (req.query.before !== undefined && before === null)) {
+    throw new Error('Thư mục hoặc trang không hợp lệ');
+  }
+  return withImap(client => readList(client, folderKey(folder), page, before, req.query.uidValidity));
+}));
 
 app.get('/api/message', wrap(req => withImap(async c => {
+  const uid = parseUid(req.query.uid);
+  if (!uid) throw new Error('UID không hợp lệ');
   let source;
-  let uid;
   const lock = await c.getMailboxLock(req.query.folder);
   try {
-    uid = Number(req.query.uid);
-    const msg = await c.fetchOne(uid, { source: true }, { uid: true });
-    if (!msg) throw new Error('Không tìm thấy thư');
-    await c.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+    checkUidValidity(c.mailbox, req.query.uidValidity);
+    const msg = await c.fetchOne(uid, { source: true, flags: true }, { uid: true });
+    if (!msg) {
+      const error = new Error('Message not found');
+      error.code = 'MESSAGE_NOT_FOUND';
+      throw error;
+    }
+    if (!msg.flags?.has('\\Seen')) {
+      await c.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+    }
     source = msg.source;
   } finally { lock.release(); }
   const p = await simpleParser(source);
-  const html = p.html ? sanitizeHtml(p.html, {
-      allowedTags: sanitizeHtml.defaults.allowedTags.concat(['img', 'h1', 'h2', 'span', 'font']),
-      allowedAttributes: { a: ['href', 'name'], img: ['src', 'alt', 'width', 'height'], '*': ['style'] },
-      allowedSchemes: ['http', 'https', 'mailto']
-    }) : null;
+  const html = p.html ? sanitizeHtml(p.html, mailHtmlOptions) : null;
   return {
     from: p.from?.text || '', to: p.to?.text || '', subject: p.subject || '',
     date: p.date || null, html, text: p.text || '',
@@ -213,9 +325,14 @@ app.get('/api/message', wrap(req => withImap(async c => {
 })));
 
 app.post('/api/delete', wrap(req => withImap(async c => {
+  const uid = parseUid(req.body?.uid);
+  if (!uid) throw new Error('UID không hợp lệ');
   const lock = await c.getMailboxLock(req.body.folder);
-  try { await c.messageDelete(Number(req.body.uid), { uid: true }); return { ok: true }; }
-  finally { lock.release(); }
+  try {
+    checkUidValidity(c.mailbox, req.body.uidValidity);
+    if (!await c.messageDelete(uid, { uid: true })) throw new Error('Không thể xóa thư');
+    return { ok: true };
+  } finally { lock.release(); }
 })));
 
 app.post('/api/send', wrap(async req => {
@@ -230,8 +347,7 @@ app.post('/api/send', wrap(async req => {
     const destination = sentFolderFromList(await client.list());
     if (!destination) return { ok: true, saved: false };
     const result = await client.append(destination, message.raw, ['\\Seen']);
-    if (!result) return { ok: true, saved: false, sentFolder: destination };
-    return { ok: true, saved: true, sentFolder: destination };
+    return { ok: true, saved: Boolean(result), sentFolder: destination };
   } catch {
     return { ok: true, saved: false };
   }
