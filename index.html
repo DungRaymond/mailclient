@@ -13,6 +13,7 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
 #app{display:none;height:100%;grid-template-columns:230px 360px minmax(0,1fr);overflow:hidden}#side{background:var(--moss);color:#e5eee8;padding:22px 14px;display:flex;flex-direction:column;gap:10px}.logo{font-family:Fraunces,serif;font-size:25px;padding:0 10px 12px}.account{font-size:12px;color:#bcd1c3;padding:0 10px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#side #nw{width:100%;background:#fff;color:var(--moss);margin-bottom:6px}.folder-list{display:grid;gap:3px}#side button.f{text-align:left;background:none;border:0;color:inherit;padding:11px 12px;border-radius:9px;cursor:pointer;min-height:42px}#side button.f.on,#side button.f:hover{background:rgba(255,255,255,.14)}
 #list{background:var(--paper);border-right:1px solid var(--line);overflow:auto;min-width:0}.list-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:20px 16px 12px;position:sticky;top:0;background:var(--paper);z-index:1}.list-head h2{font-size:17px;margin:0}.count{color:var(--muted);font-size:12px}.menu,.drawer-close{display:none}.list-body{min-height:calc(100% - 65px)}.it{padding:14px 16px;border-top:1px solid var(--line);cursor:pointer;min-height:78px}.it:hover,.it.on{background:var(--mist)}.it .a{display:flex;justify-content:space-between;gap:8px;font-size:14px}.it .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.it.new .n,.it.new .s{font-weight:700}.it .s{font-size:14px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px}.meta{color:var(--muted);font-size:14px;line-height:1.65}.date{font-size:12px;white-space:nowrap}
 #read{padding:28px clamp(20px,4vw,56px);overflow:auto;display:flex;flex-direction:column;gap:14px;min-width:0}.read-top{display:flex;gap:8px;align-items:center;min-height:40px}.read-title{font-size:clamp(22px,3vw,30px);overflow-wrap:anywhere}.read-actions{display:flex;gap:8px;margin-left:auto}.read-empty{margin:auto;text-align:center;color:var(--muted)}#read iframe{flex:1;min-height:360px;border:1px solid var(--line);border-radius:10px;background:#fff;width:100%}
+.attachments{min-width:0}.attachments summary{color:var(--moss2);cursor:pointer;font-weight:600;line-height:1.65;min-height:32px;padding:4px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.attachment-list{max-height:7rem;overflow:auto;overflow-wrap:anywhere;word-break:break-word;margin:4px 0 0;padding:4px 8px 4px 28px;border-left:2px solid var(--line)}.attachment-list li{overflow-wrap:anywhere;word-break:break-word}
 #dlg{border:0;border-radius:15px;width:560px;max-width:94vw;padding:25px;box-shadow:var(--shadow)}#dlg::backdrop{background:#15241b66;backdrop-filter:blur(2px)}#dlg form{display:grid;gap:12px}.modal-title{font-size:23px}.dialog-actions{display:flex;gap:8px;justify-content:flex-end}.mobile-only{display:none}
 #side{overflow:auto}
 #side .err{color:#ffd8cf}
@@ -114,6 +115,13 @@ const listMaxAge = 60_000;
 const deviceMaxAge = 7 * 24 * 60 * 60_000;
 const cachedMessageLimit = 300;
 const listCacheKey = name => `list:${name}`;
+const attachmentBreakpoint = window.matchMedia('(max-width: 900px)');
+let currentAttachmentPanel = null;
+
+attachmentBreakpoint.addEventListener('change', () => {
+  const panel = currentAttachmentPanel;
+  if (panel && panel.dataset.userToggled !== 'true') panel.open = !attachmentBreakpoint.matches;
+});
 
 function restoreDeviceCache(cacheId) {
   if (typeof cacheId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(cacheId)) return;
@@ -249,6 +257,7 @@ function closeDrawer() {
 }
 
 function clearReaderContent() {
+  currentAttachmentPanel = null;
   $('#read').querySelectorAll(':scope > :not(.read-top)').forEach(element => element.remove());
 }
 
@@ -523,8 +532,17 @@ async function openMessage(item) {
     const body = message.html || `<pre style="white-space:pre-wrap;font-family:inherit">${esc(message.text || '')}</pre>`;
     const imageHint = /<img\b[^>]*\bsrc="https:/i.test(message.html || '')
       ? '<p class="meta">Nếu ảnh bên ngoài không hiện, nguồn ảnh có thể yêu cầu đăng nhập hoặc không cho phép nhúng.</p>' : '';
+    const attachmentNames = message.attachments.map(name => `<li>${esc(name)}</li>`).join('');
+    const attachmentBlock = message.attachments.length
+      ? `<details class="attachments"${attachmentBreakpoint.matches ? '' : ' open'}><summary>Đính kèm (${message.attachments.length})</summary><ul class="attachment-list">${attachmentNames}</ul></details>`
+      : '';
     $('#read').insertAdjacentHTML('beforeend',
-      `<h1 class="read-title">${esc(message.subject)}</h1><div class="meta">Từ: ${esc(message.from)}<br>Đến: ${esc(message.to)}<br>${fmt(message.date)}${message.attachments.length ? '<br>Đính kèm: ' + esc(message.attachments.join(', ')) : ''}</div>${imageHint}<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>`);
+      `<h1 class="read-title">${esc(message.subject)}</h1><div class="meta">Từ: ${esc(message.from)}<br>Đến: ${esc(message.to)}<br>${fmt(message.date)}${attachmentBlock}</div>${imageHint}<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>`);
+    const attachments = $('#read .attachments');
+    currentAttachmentPanel = attachments;
+    attachments?.querySelector('summary').addEventListener('click', () => {
+      if (currentAttachmentPanel === attachments) attachments.dataset.userToggled = 'true';
+    });
     $('#read iframe').srcdoc = `<!doctype html><html lang="vi"><head><meta charset="utf-8">
       <meta name="referrer" content="no-referrer">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
