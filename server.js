@@ -13,14 +13,21 @@ const creds = process.env.EMAIL_ID && process.env.PRIVATE_EMAIL_PW
 const cacheId = creds && crypto.createHash('sha256').update(JSON.stringify([HOST, creds.user])).digest('base64url');
 const validPin = pin => typeof pin === 'string' && /^[0-9]{8,16}$/.test(pin);
 const hashPin = pin => crypto.createHash('sha256').update(pin).digest();
-const PIN_HASH = validPin(process.env.EMAIL_LOGIN_PIN) ? hashPin(process.env.EMAIL_LOGIN_PIN) : null;
+const loginPin = process.env.EMAIL_LOGIN_PIN;
+const PIN_HASH = validPin(loginPin) ? hashPin(loginPin) : null;
+// Derive the same signing key on every worker without putting credentials in the cookie.
+const sessionKey = creds && PIN_HASH ? crypto.scryptSync(
+  JSON.stringify([creds.pass, loginPin]),
+  JSON.stringify(['gaia-mail/session/v1', process.env.VERCEL_ENV || process.env.NODE_ENV || 'development', HOST, creds.user]),
+  32,
+) : null;
 const LOGIN_WINDOW = 15 * 60 * 1000;
 const LOGIN_LIMIT = 5;
 let imap = null;
 let imapConnect = null;
-const sessions = new Map();
+const revokedSessions = new Map();
 const SESSION_TTL = 8 * 60 * 60 * 1000;
-const secureCookie = process.env.NODE_ENV === 'production';
+const secureCookie = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
 const COOKIE = secureCookie ? '__Host-mail_session' : 'mail_session';
 const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: secureCookie, path: '/' };
 let failedLogins = [];
@@ -53,7 +60,7 @@ app.use('/api', (req, res, next) => {
   const site = req.get('Sec-Fetch-Site');
   const origin = req.get('Origin');
   const host = req.get('Host');
-  const protocol = secureCookie || process.env.VERCEL === '1' ? 'https' : req.protocol;
+  const protocol = secureCookie ? 'https' : req.protocol;
   if (site === 'cross-site' || site === 'same-site' ||
       (origin !== undefined && !matchesOrigin(origin, host, protocol))) {
     return res.status(403).json({ error: 'Chỉ hỗ trợ yêu cầu từ trang Gaia Mail' });
@@ -91,24 +98,37 @@ function sessionToken(req) {
   const pair = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith(COOKIE + '='));
   try { return pair ? decodeURIComponent(pair.slice(COOKIE.length + 1)) : ''; } catch { return ''; }
 }
+function signSession(payload) {
+  return crypto.createHmac('sha256', sessionKey).update(payload).digest('base64url');
+}
 function session(req) {
-  const token = sessionToken(req), value = sessions.get(token);
-  if (!value) return null;
-  if (value.expires <= Date.now()) { sessions.delete(token); return null; }
-  return value;
+  if (!sessionKey) return null;
+  const match = /^(v1\.([A-Za-z0-9_-]{43})\.([0-9]{1,16}))\.([A-Za-z0-9_-]{43})$/.exec(sessionToken(req));
+  if (!match) return null;
+  const [, payload, nonce, expiry, signature] = match;
+  const expires = Number(expiry);
+  if (!Number.isSafeInteger(expires) || expires <= Date.now() || revokedSessions.has(nonce)) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(signSession(payload)))) return null;
+  return { nonce, expires };
 }
 function requireSession(req, res, next) {
-  if (!session(req)) return res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn' });
+  req.mailSession = session(req);
+  if (!req.mailSession) return res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn' });
   next();
 }
-function issueSession(req, res) {
+function revokeSession(value) {
+  if (!value) return;
   const now = Date.now();
-  for (const [key, value] of sessions) if (value.expires <= now) sessions.delete(key);
-  sessions.delete(sessionToken(req));
-  while (sessions.size >= 100) sessions.delete(sessions.keys().next().value);
-  const token = crypto.randomBytes(32).toString('base64url');
-  sessions.set(token, { expires: now + SESSION_TTL });
-  res.cookie(COOKIE, token, { ...cookieOptions, maxAge: SESSION_TTL });
+  for (const [nonce, expires] of revokedSessions) if (expires <= now) revokedSessions.delete(nonce);
+  // This retains revocation for the current worker; other workers validate the signed expiry.
+  if (revokedSessions.size >= 1024) revokedSessions.delete(revokedSessions.keys().next().value);
+  revokedSessions.set(value.nonce, value.expires);
+}
+function issueSession(req, res) {
+  revokeSession(session(req));
+  const nonce = crypto.randomBytes(32).toString('base64url');
+  const payload = `v1.${nonce}.${Date.now() + SESSION_TTL}`;
+  res.cookie(COOKIE, `${payload}.${signSession(payload)}`, { ...cookieOptions, maxAge: SESSION_TTL });
 }
 function need() { if (!creds) throw new Error('Mailbox configuration unavailable'); return creds; }
 
@@ -240,7 +260,7 @@ app.post('/api/login', express.json({ limit: '1kb' }), async (req, res) => {
 app.use('/api', requireSession, express.json({ limit: '2mb' }));
 app.get('/api/session', (req, res) => res.json({ authenticated: true, cacheId }));
 app.post('/api/logout', (req, res) => {
-  sessions.delete(sessionToken(req));
+  revokeSession(req.mailSession);
   res.clearCookie(COOKIE, cookieOptions);
   res.json({ ok: true });
 });
