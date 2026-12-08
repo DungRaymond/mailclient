@@ -115,13 +115,6 @@ const listMaxAge = 60_000;
 const deviceMaxAge = 7 * 24 * 60 * 60_000;
 const cachedMessageLimit = 300;
 const listCacheKey = name => `list:${name}`;
-const attachmentBreakpoint = window.matchMedia('(max-width: 900px)');
-let currentAttachmentPanel = null;
-
-attachmentBreakpoint.addEventListener('change', () => {
-  const panel = currentAttachmentPanel;
-  if (panel && panel.dataset.userToggled !== 'true') panel.open = !attachmentBreakpoint.matches;
-});
 
 function restoreDeviceCache(cacheId) {
   if (typeof cacheId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(cacheId)) return;
@@ -257,7 +250,6 @@ function closeDrawer() {
 }
 
 function clearReaderContent() {
-  currentAttachmentPanel = null;
   $('#read').querySelectorAll(':scope > :not(.read-top)').forEach(element => element.remove());
 }
 
@@ -534,15 +526,10 @@ async function openMessage(item) {
       ? '<p class="meta">Nếu ảnh bên ngoài không hiện, nguồn ảnh có thể yêu cầu đăng nhập hoặc không cho phép nhúng.</p>' : '';
     const attachmentNames = message.attachments.map(name => `<li>${esc(name)}</li>`).join('');
     const attachmentBlock = message.attachments.length
-      ? `<details class="attachments"${attachmentBreakpoint.matches ? '' : ' open'}><summary>Đính kèm (${message.attachments.length})</summary><ul class="attachment-list">${attachmentNames}</ul></details>`
+      ? `<details class="attachments"><summary>Đính kèm (${message.attachments.length})</summary><ul class="attachment-list">${attachmentNames}</ul></details>`
       : '';
     $('#read').insertAdjacentHTML('beforeend',
       `<h1 class="read-title">${esc(message.subject)}</h1><div class="meta">Từ: ${esc(message.from)}<br>Đến: ${esc(message.to)}<br>${fmt(message.date)}${attachmentBlock}</div>${imageHint}<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>`);
-    const attachments = $('#read .attachments');
-    currentAttachmentPanel = attachments;
-    attachments?.querySelector('summary').addEventListener('click', () => {
-      if (currentAttachmentPanel === attachments) attachments.dataset.userToggled = 'true';
-    });
     $('#read iframe').srcdoc = `<!doctype html><html lang="vi"><head><meta charset="utf-8">
       <meta name="referrer" content="no-referrer">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
