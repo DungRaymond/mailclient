@@ -46,12 +46,12 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
 </head>
 <body>
 <div id="login"><form id="lf"><h1>Gaia Mail</h1><p class="tagline">Không gian thư gọn gàng cho công việc mỗi ngày.</p>
-<label>Email<input id="em" type="email" value="info@gaiacosmetics.vn" autocomplete="username" required></label>
-<label>Mật khẩu<input id="pw" type="password" autocomplete="current-password" required></label>
-<div class="err" id="le" role="alert" aria-live="polite"></div><button class="btn" id="login-btn">Đăng nhập</button></form></div>
-<main id="app">
-<nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account" id="account"></div><button class="btn" id="nw">＋ Soạn thư</button><div class="folder-list" id="fl"></div></nav>
-<section id="list" aria-label="Danh sách thư"><header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><span class="count" id="list-count"></span></header><div class="list-body" id="list-body" tabindex="-1"></div></section>
+ <label>Mã PIN (8–16 chữ số)<input id="pin" type="password" inputmode="numeric" pattern="[0-9]{8,16}" maxlength="16" autocomplete="off" required></label>
+<div class="err" id="le" role="alert" aria-live="polite"></div><button class="btn" id="login-btn" disabled>Đăng nhập</button></form></div>
+ <main id="app">
+ <div id="notice" role="status" aria-live="polite" style="display:none;position:fixed;z-index:10;left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(560px,calc(100vw - 32px));padding:14px 18px;background:#fff4d6;color:#684b00;border:1px solid #e7d08b;border-radius:10px;box-shadow:0 8px 28px #15241b33"></div>
+ <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><button class="btn ghost" id="logout">Đăng xuất</button><div class="folder-list" id="fl"></div></nav>
+ <section id="list" aria-label="Danh sách thư"><header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><span class="count" id="list-count"></span></header><div class="list-body" id="list-body" tabindex="-1"></div></section>
 <section id="read" aria-live="polite"><div class="read-top"><button class="btn ghost mobile-only" id="back">← Danh sách</button><div class="read-actions"><button class="btn" id="rp" disabled>Trả lời</button><button class="btn ghost" id="dl" disabled>Xóa</button></div></div><div class="read-empty"><h2>Chào mừng bạn</h2><p>Chọn một thư để đọc.</p></div></section>
 </main>
 <dialog id="dlg"><form id="cf"><h1 class="modal-title">Thư mới</h1><label>Đến<input id="to" type="email" placeholder="email@example.com" required></label><label>Tiêu đề<input id="su" placeholder="Tiêu đề"></label><label>Nội dung<textarea id="bo" rows="10" placeholder="Viết nội dung thư…"></textarea></label><div class="err" id="ce" role="alert"></div><div class="dialog-actions"><button type="button" class="btn ghost" id="cc">Hủy</button><button class="btn" id="send-btn">Gửi thư</button></div></form></dialog>
@@ -71,8 +71,10 @@ let listAbort = null;
 let messageAbort = null;
 let deletingMessage = null;
 let sendPending = false;
+let authGeneration = 0;
 
 async function api(path, body, signal) {
+  const requestGeneration = authGeneration;
   const init = {signal};
   if (body) {
     init.method = 'POST';
@@ -80,8 +82,55 @@ async function api(path, body, signal) {
     init.body = JSON.stringify(body);
   }
   const response = await fetch('/api/' + path, init);
-  if (!response.ok) throw new Error(await response.text());
+  if (!response.ok) {
+    let message = 'Yêu cầu không thành công';
+    try { message = (await response.json()).error || message; } catch {}
+    if (response.status === 401 && path !== 'login' && path !== 'session' && requestGeneration === authGeneration) {
+      expireLogin(message);
+    }
+    throw new Error(message);
+  }
   return response.json();
+}
+
+function expireLogin(message = '') {
+  authGeneration++;
+  listRequest++;
+  messageRequest++;
+  listAbort?.abort();
+  messageAbort?.abort();
+  if ($('#dlg').open) $('#dlg').close();
+  deletingMessage = null;
+  sendPending = false;
+  setBusy($('#dl'), false);
+  setBusy($('#send-btn'), false);
+  setBusy($('#cc'), false);
+  $('#list-body').innerHTML = '';
+  $('#list-count').textContent = '';
+  $('#fl').innerHTML = '';
+  $('#list-title').textContent = 'Hộp thư đến';
+  $('#app').classList.remove('reading', 'folders-open');
+  folder = 'INBOX';
+  foldersCache = [];
+  resetReader();
+  $('#cf').reset();
+  $('#ce').textContent = '';
+  $('#notice').textContent = '';
+  $('#notice').style.display = 'none';
+  $('#app').style.display = 'none';
+  $('#login').style.display = 'grid';
+  $('#le').textContent = message;
+  $('#pin').value = '';
+  $('#pin').focus();
+}
+
+function showMailbox() {
+  authGeneration++;
+  $('#login').style.display = 'none';
+  $('#app').style.display = 'grid';
+  focusListOrToggle();
+  folders();
+  load();
 }
 
 function setBusy(element, busy) {
@@ -125,11 +174,15 @@ function renderFolderError() {
 }
 
 async function folders() {
+  const generation = authGeneration;
   $('#fl').innerHTML = '<span class="meta" style="padding:8px 10px;color:#d5e4da">Đang tải thư mục…</span>';
   try {
-    foldersCache = await api('folders');
+    const result = await api('folders');
+    if (generation !== authGeneration) return;
+    foldersCache = result;
     renderFolders();
   } catch {
+    if (generation !== authGeneration) return;
     renderFolderError();
   }
 }
@@ -149,6 +202,7 @@ function updateFolderSelection() {
 }
 
 async function load() {
+  const generation = authGeneration;
   const request = ++listRequest;
   if (listAbort) listAbort.abort();
   listAbort = new AbortController();
@@ -157,7 +211,7 @@ async function load() {
   $('#list-body').innerHTML = '<p class="meta" style="padding:22px">Đang tải thư…</p>';
   try {
     const result = await api('list?folder=' + encodeURIComponent(folder), null, listAbort.signal);
-    if (request !== listRequest) return;
+    if (request !== listRequest || generation !== authGeneration) return;
     $('#list-count').textContent = `${result.items.length} thư`;
     $('#list-body').innerHTML = result.items.length ? result.items.map(message =>
       `<article class="it${message.seen ? '' : ' new'}" tabindex="0" role="button" data-u="${message.uid}">
@@ -165,7 +219,7 @@ async function load() {
         <div class="s">${esc(message.subject)}</div>
       </article>`).join('') : '<p class="meta" style="padding:22px">Thư mục trống.</p>';
   } catch (error) {
-    if (error.name !== 'AbortError' && request === listRequest) {
+    if (error.name !== 'AbortError' && request === listRequest && generation === authGeneration) {
       $('#list-body').innerHTML = `<div class="err" style="padding:22px" role="alert">Không tải được thư: ${esc(error.message)}<br><button class="btn ghost" id="retry-list" type="button">Thử lại</button></div>`;
       $('#retry-list').onclick = load;
     }
@@ -173,6 +227,7 @@ async function load() {
 }
 
 async function openMessage(item) {
+  const generation = authGeneration;
   const selectedFolder = folder;
   const selectedUid = Number(item.dataset.u);
   if (deletingMessage?.folder === selectedFolder && deletingMessage.uid === selectedUid) return;
@@ -190,7 +245,7 @@ async function openMessage(item) {
   if ($('#back').getClientRects().length) $('#back').focus();
   try {
     const message = await api(`message?folder=${encodeURIComponent(selectedFolder)}&uid=${selectedUid}`, null, messageAbort.signal);
-    if (request !== messageRequest || selectedFolder !== folder) return;
+    if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) return;
     cur = {...message, uid:selectedUid, folder:selectedFolder};
     item.classList.remove('new');
     $('#read').querySelector('.reader-state')?.remove();
@@ -201,7 +256,7 @@ async function openMessage(item) {
     $('#rp').disabled = false;
     $('#dl').disabled = Boolean(deletingMessage);
   } catch (error) {
-    if (error.name !== 'AbortError' && request === messageRequest) {
+    if (error.name !== 'AbortError' && request === messageRequest && generation === authGeneration) {
       $('#read').querySelector('.reader-state')?.remove();
       $('#read').insertAdjacentHTML('beforeend', `<p class="err reader-state" role="alert">Không mở được thư: ${esc(error.message)}</p>`);
     }
@@ -212,11 +267,13 @@ async function deleteCurrent() {
   if (deletingMessage || !cur) return;
   if (!confirm('Xóa thư này?')) return;
   const target = cur;
+  const generation = authGeneration;
   deletingMessage = target;
   setBusy($('#dl'), true);
   $('#read .delete-error')?.remove();
   try {
     await api('delete', {folder:target.folder, uid:target.uid});
+    if (generation !== authGeneration) return;
     if (folder !== target.folder) return;
     if (cur?.uid === target.uid) {
       resetReader();
@@ -232,13 +289,16 @@ async function deleteCurrent() {
     if (remaining) $('#list-count').textContent = `${remaining} thư`;
     else await load();
   } catch (error) {
+    if (generation !== authGeneration) return;
     if (cur?.folder === target.folder && cur.uid === target.uid) {
       $('#read').insertAdjacentHTML('beforeend', `<p class="err reader-state delete-error" role="alert">Không thể xóa thư: ${esc(error.message)}</p>`);
     }
   } finally {
-    deletingMessage = null;
-    setBusy($('#dl'), false);
-    $('#dl').disabled = !cur;
+    if (generation === authGeneration) {
+      deletingMessage = null;
+      setBusy($('#dl'), false);
+      $('#dl').disabled = !cur;
+    }
   }
 }
 
@@ -255,30 +315,51 @@ function compose(to = '', subject = '') {
 $('#lf').onsubmit = async event => {
   event.preventDefault();
   const button = $('#login-btn');
-  if (button.disabled) return;
-  const email = $('#em').value.trim();
+  if (button.disabled || $('#logout').disabled) return;
   setBusy(button, true);
   $('#le').textContent = '';
   try {
-    await api('login', {email, password:$('#pw').value});
-    $('#pw').value = '';
-    $('#account').textContent = email;
-    $('#login').style.display = 'none';
-    $('#app').style.display = 'grid';
-    focusListOrToggle();
-    await Promise.all([folders(), load()]);
+    await api('login', {pin:$('#pin').value});
+    showMailbox();
   } catch (error) {
     $('#le').textContent = 'Không đăng nhập được: ' + error.message;
+    $('#pin').focus();
   } finally {
+    $('#pin').value = '';
     setBusy(button, false);
   }
 };
+
+(async () => {
+  try {
+    const state = await api('session');
+    if (state.authenticated) showMailbox();
+  } catch { /* show PIN form */ }
+  finally { setBusy($('#login-btn'), false); }
+})();
 
 $('#folder-toggle').onclick = () => {
   $('#app').classList.add('folders-open');
   $('#drawer-close').focus();
 };
 $('#drawer-close').onclick = closeDrawer;
+$('#logout').onclick = async () => {
+  const button = $('#logout');
+  const generation = authGeneration;
+  if (button.disabled) return;
+  setBusy(button, true);
+  try {
+    await api('logout', {});
+    if (generation === authGeneration) expireLogin();
+  } catch {
+    if (generation === authGeneration) {
+      $('#notice').textContent = 'Chưa đăng xuất được. Hãy thử lại.';
+      $('#notice').style.display = 'block';
+    }
+  } finally {
+    setBusy(button, false);
+  }
+};
 $('#fl').onclick = event => {
   const button = event.target.closest('.f');
   if (!button) return;
@@ -319,18 +400,31 @@ $('#cf').onsubmit = async event => {
   event.preventDefault();
   if (sendPending) return;
   sendPending = true;
+  const generation = authGeneration;
   setBusy($('#send-btn'), true);
   setBusy($('#cc'), true);
   $('#ce').textContent = '';
   try {
-    await api('send', {to:$('#to').value.trim(), subject:$('#su').value, body:$('#bo').value});
+    const result = await api('send', {to:$('#to').value.trim(), subject:$('#su').value, body:$('#bo').value});
+    if (generation !== authGeneration) return;
     $('#dlg').close();
+    if (result.saved === false) {
+      $('#notice').textContent = 'Thư đã gửi nhưng chưa lưu được trong Đã gửi. Không gửi lại thư này.';
+      $('#notice').style.display = 'block';
+    } else {
+      $('#notice').style.display = 'none';
+      const sentFolder = result.sentFolder;
+      if (sentFolder && folder === sentFolder) load();
+    }
   } catch (error) {
+    if (generation !== authGeneration) return;
     $('#ce').textContent = 'Chưa gửi được: ' + error.message;
   } finally {
-    sendPending = false;
-    setBusy($('#send-btn'), false);
-    setBusy($('#cc'), false);
+    if (generation === authGeneration) {
+      sendPending = false;
+      setBusy($('#send-btn'), false);
+      setBusy($('#cc'), false);
+    }
   }
 };
 </script>
