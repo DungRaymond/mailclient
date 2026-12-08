@@ -267,19 +267,47 @@ app.post('/api/logout', (req, res) => {
 
 app.get('/api/folders', wrap(() => withImap(async client => (await client.list()).map(folder => folder.path))));
 
-async function readList(c, folder, page, before, expectedValidity) {
+function parseCalendarDate(value) {
+  if (typeof value !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(value) || value.startsWith('0000')) {
+    return null;
+  }
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value ? date : null;
+}
+
+function sentDateCriteria(from, to) {
+  const criteria = {};
+  if (from) criteria.sentSince = from;
+  if (to) {
+    if (from?.getTime() === to.getTime()) return { sentOn: to };
+    // IMAP SENTBEFORE is exclusive, so include the end date by advancing one day.
+    if (to.toISOString().slice(0, 10) !== '9999-12-31') {
+      criteria.sentBefore = new Date(to.getTime() + 86_400_000);
+    }
+  }
+  return criteria;
+}
+
+async function readList(c, folder, { page, before, expectedValidity, dateCriteria }) {
   const lock = await c.getMailboxLock(folder);
   try {
-    const total = c.mailbox.exists;
+    let total = c.mailbox.exists;
     const uidValidity = checkUidValidity(c.mailbox, expectedValidity);
     let messages;
     let hasOlder;
-    if (before !== null) {
-      const uids = total && before > 1 ? await c.search({ uid: `1:${before - 1}` }, { uid: true }) : [];
+    if (dateCriteria || before !== null) {
+      const criteria = dateCriteria || (before > 1 ? { uid: `1:${before - 1}` } : null);
+      const uids = total && criteria ? await c.search(criteria, { uid: true }) : [];
       if (!Array.isArray(uids)) throw new Error('IMAP UID search failed');
-      uids.sort((a, b) => a - b);
-      hasOlder = uids.length > PAGE_SIZE;
-      if (uids.length) messages = c.fetch(uids.slice(-PAGE_SIZE), messageEnvelope, { uid: true });
+      if (dateCriteria) total = uids.length;
+      const eligible = dateCriteria && before !== null ? uids.filter(uid => uid < before) : uids;
+      eligible.sort((a, b) => a - b);
+      const end = eligible.length - (before === null ? page * PAGE_SIZE : 0);
+      if (end > 0) {
+        const start = Math.max(0, end - PAGE_SIZE);
+        hasOlder = start > 0;
+        messages = c.fetch(eligible.slice(start, end), messageEnvelope, { uid: true });
+      }
     } else {
       const end = total - page * PAGE_SIZE;
       if (end >= 1) {
@@ -310,11 +338,21 @@ app.get('/api/list', wrap(req => {
   const folder = req.query.folder || 'INBOX';
   const page = Number(req.query.page || 0);
   const before = parseUid(req.query.before);
+  const dateFrom = parseCalendarDate(req.query.dateFrom);
+  const dateTo = parseCalendarDate(req.query.dateTo);
   if (typeof folder !== 'string' || !Number.isSafeInteger(page) || page < 0 ||
-      (req.query.before !== undefined && before === null)) {
+      (req.query.before !== undefined && before === null) ||
+      (req.query.dateFrom !== undefined && !dateFrom) ||
+      (req.query.dateTo !== undefined && !dateTo) ||
+      (dateFrom && dateTo && dateFrom > dateTo)) {
     throw new Error('Thư mục hoặc trang không hợp lệ');
   }
-  return withImap(client => readList(client, folderKey(folder), page, before, req.query.uidValidity));
+  return withImap(client => readList(client, folderKey(folder), {
+    page,
+    before,
+    expectedValidity: req.query.uidValidity,
+    dateCriteria: dateFrom || dateTo ? sentDateCriteria(dateFrom, dateTo) : null,
+  }));
 }));
 
 app.get('/api/message', wrap(req => withImap(async c => {

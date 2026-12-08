@@ -18,6 +18,15 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
 #side .err{color:#ffd8cf}
 #side .btn.ghost{color:inherit}
  .list-tools{display:flex;align-items:center;gap:8px;white-space:nowrap}
+ .date-filter{padding:10px 16px;border-top:1px solid var(--line)}
+ .date-filter summary{color:var(--moss);font-weight:600;cursor:pointer}
+ .date-filter form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
+ .date-filter label{min-width:0;font-size:13px}
+ .date-filter input{min-width:0;margin-top:4px;padding:8px;font-size:14px}
+ .date-filter-actions,.date-filter-note{grid-column:1/-1}
+ .date-filter-actions{display:flex;flex-wrap:wrap;gap:8px}
+ .date-filter-note{margin:0;font-size:12px}
+ #date-filter-error:empty{display:none}
  .list-footer{display:grid;justify-items:center;padding:0 16px 16px}
  .list-footer #list-status{margin:6px 0;text-align:center}
  .list-footer #list-status:empty{margin:0}
@@ -59,6 +68,16 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
  <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><button class="btn ghost" id="logout">Đăng xuất</button><div class="folder-list" id="fl"></div><button class="btn ghost" id="clear-device-cache" type="button">Xóa bộ nhớ đệm trên máy</button></nav>
  <section id="list" aria-label="Danh sách thư">
   <header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><div class="list-tools"><span class="count" id="list-count"></span><button class="btn ghost" id="refresh-list" type="button" aria-label="Làm mới" title="Làm mới">↻</button></div></header>
+  <details class="date-filter" id="date-filter">
+    <summary>Lọc theo ngày <span class="count" id="date-filter-active"></span></summary>
+    <form id="date-filter-form">
+      <label>Từ ngày<input type="date" id="date-from" min="0001-01-01" max="9999-12-31"></label>
+      <label>Đến ngày<input type="date" id="date-to" min="0001-01-01" max="9999-12-31"></label>
+      <p class="meta date-filter-note">Theo ngày gửi ghi trong thư. Chọn cùng một ngày ở cả hai ô để lọc một ngày.</p>
+      <div class="date-filter-actions"><button class="btn" type="submit">Áp dụng</button><button class="btn ghost" type="button" id="clear-date-filter">Xóa lọc</button></div>
+      <p class="err date-filter-note" id="date-filter-error" role="alert"></p>
+    </form>
+  </details>
   <div class="list-body" id="list-body" tabindex="-1"></div>
   <footer class="list-footer"><p id="list-status" class="meta" role="status"></p><button class="btn ghost" id="load-older" type="button" hidden>Tải thư cũ hơn</button></footer>
  </section>
@@ -72,6 +91,8 @@ const label = {INBOX:'Hộp thư đến',Sent:'Đã gửi',Trash:'Thùng rác',D
 const nice = name => label[name.replace(/^INBOX\./,'')] || name.replace(/^INBOX\./,'');
 const dateFormat = new Intl.DateTimeFormat('vi-VN', {dateStyle:'short', timeStyle:'short'});
 const fmt = date => date ? dateFormat.format(new Date(date)) : '';
+const noDateFilter = { dateFrom: '', dateTo: '' };
+let dateFilter = noDateFilter;
 let folder = 'INBOX';
 let cur = null;
 let foldersCache = [];
@@ -172,6 +193,11 @@ function expireLogin(message = '') {
   $('#list-title').textContent = 'Hộp thư đến';
   $('#app').classList.remove('reading', 'folders-open');
   folder = 'INBOX';
+  dateFilter = noDateFilter;
+  $('#date-filter').open = false;
+  $('#date-filter-form').reset();
+  $('#date-filter-active').textContent = '';
+  $('#date-filter-error').textContent = '';
   foldersCache = [];
   activeList = null;
   listBusy = false;
@@ -293,11 +319,13 @@ function updateListControls() {
 }
 
 function renderList(result, savedAt = Date.now()) {
-  activeList = { ...result, folder, savedAt };
+  activeList = { ...result, folder, savedAt, dateFilter };
   const focused = document.activeElement?.closest('.it')?.dataset.u;
   const body = $('#list-body');
   if (result.items.length) body.innerHTML = messageRows(result.items);
-  else body.innerHTML = '<p class="meta" style="padding:22px">Thư mục trống.</p>';
+  else body.innerHTML = dateFilter === noDateFilter
+    ? '<p class="meta" style="padding:22px">Thư mục trống.</p>'
+    : '<p class="meta" style="padding:22px">Không có thư trong khoảng ngày này.</p>';
   if (focused) body.querySelector(`[data-u="${focused}"]`)?.focus({ preventScroll: true });
   updateListControls();
 }
@@ -331,22 +359,31 @@ function keepCachedOlder(result, cached) {
   };
 }
 
+function listQuery(folder, filter) {
+  const query = new URLSearchParams({ folder });
+  if (filter.dateFrom) query.set('dateFrom', filter.dateFrom);
+  if (filter.dateTo) query.set('dateTo', filter.dateTo);
+  return query;
+}
+
 async function load(refresh = false) {
   const generation = authGeneration;
   const request = ++listRequest;
   const revision = cacheRevision;
   const targetFolder = folder;
+  const filter = dateFilter;
+  const useDeviceCache = filter === noDateFilter;
   const key = listCacheKey(targetFolder);
   listAbort?.abort();
   listAbort = new AbortController();
   listBusy = false;
   $('#list-title').textContent = nice(folder);
   $('#list-status').textContent = '';
-  if (activeList?.folder !== targetFolder) {
+  if (activeList?.folder !== targetFolder || activeList.dateFilter !== filter) {
     activeList = null;
     $('#list').scrollTop = 0;
   }
-  const cached = cachedEntry(key);
+  const cached = useDeviceCache ? cachedEntry(key) : null;
   if (!refresh && validListSnapshot(cached)) {
     renderList(cached.value, cached.savedAt);
     if (Date.now() - cached.savedAt < listMaxAge) return;
@@ -359,11 +396,12 @@ async function load(refresh = false) {
     $('#list-status').textContent = 'Đang cập nhật danh sách…';
   }
   try {
-    const query = new URLSearchParams({ folder: targetFolder });
+    const query = listQuery(targetFolder, filter);
     const result = await api(`list?${query}`, null, listAbort.signal);
     if (request !== listRequest || generation !== authGeneration) return;
-    const list = revision === cacheRevision ? keepCachedOlder(result, cachedEntry(key)) : result;
-    if (revision === cacheRevision) rememberList(key, list);
+    const canSave = useDeviceCache && revision === cacheRevision;
+    const list = canSave ? keepCachedOlder(result, cachedEntry(key)) : result;
+    if (canSave) rememberList(key, list);
     $('#list-status').textContent = '';
     renderList(list);
   } catch (error) {
@@ -388,7 +426,8 @@ async function loadOlder() {
   const request = ++listRequest;
   const generation = authGeneration;
   const revision = cacheRevision;
-  const query = new URLSearchParams({ folder, before: current.nextBefore });
+  const query = listQuery(current.folder, current.dateFilter);
+  query.set('before', current.nextBefore);
   if (current.uidValidity) query.set('uidValidity', current.uidValidity);
   listAbort?.abort();
   listAbort = new AbortController();
@@ -404,7 +443,9 @@ async function loadOlder() {
     current.items = current.items.concat(older);
     current.total = Math.max(current.items.length, result.total);
     current.nextBefore = result.nextBefore;
-    if (revision === cacheRevision) rememberList(listCacheKey(current.folder), current, current.savedAt);
+    if (current.dateFilter === noDateFilter && revision === cacheRevision) {
+      rememberList(listCacheKey(current.folder), current, current.savedAt);
+    }
     $('#list-body').insertAdjacentHTML('beforeend', messageRows(older));
     $('#list-status').textContent = current.nextBefore ? '' : 'Đã đến cuối danh sách.';
     if (focusOnArrival && older.length) {
@@ -424,6 +465,18 @@ async function loadOlder() {
       updateListControls();
     }
   }
+}
+
+function applyDateFilter(filter) {
+  $('#date-filter-error').textContent = '';
+  if (dateFilter.dateFrom === filter.dateFrom && dateFilter.dateTo === filter.dateTo) return;
+  dateFilter = filter;
+  $('#date-filter-active').textContent = filter === noDateFilter ? '' : '· Đang lọc';
+  messageAbort?.abort();
+  messageRequest++;
+  $('#app').classList.remove('reading');
+  resetReader();
+  load();
 }
 
 async function openMessage(item) {
@@ -578,6 +631,21 @@ $('#drawer-close').onclick = closeDrawer;
 $('#refresh-list').onclick = () => {
   folders(true);
   load(true);
+};
+$('#date-filter-form').onsubmit = event => {
+  event.preventDefault();
+  const dateFrom = $('#date-from').value;
+  const dateTo = $('#date-to').value;
+  if (dateFrom && dateTo && dateFrom > dateTo) {
+    $('#date-filter-error').textContent = 'Đến ngày không được trước Từ ngày.';
+    $('#date-to').focus();
+    return;
+  }
+  applyDateFilter(dateFrom || dateTo ? { dateFrom, dateTo } : noDateFilter);
+};
+$('#clear-date-filter').onclick = () => {
+  $('#date-filter-form').reset();
+  applyDateFilter(noDateFilter);
 };
 $('#load-older').onclick = loadOlder;
 $('#clear-device-cache').onclick = () => {
