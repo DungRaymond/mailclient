@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#173a2a"><title>Gaia Mail</title>
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,500;600&display=swap" rel="stylesheet">
+<style>
+:root{--moss:#173a2a;--moss2:#2d6549;--sage:#9db9a8;--mist:#eef3ef;--paper:#fff;--ink:#15241b;--muted:#607067;--line:#d7e1da;--err:#b3361f;--shadow:0 12px 35px #173a2a14}
+*{box-sizing:border-box}html,body{height:100%;margin:0}body{font-family:"Be Vietnam Pro",system-ui,sans-serif;color:var(--ink);background:var(--mist)}
+button,input,textarea{font:inherit}.btn{min-height:40px;padding:0 16px;border:0;border-radius:9px;background:var(--moss);color:#fff;font-weight:600;cursor:pointer;transition:.15s ease}.btn:hover{background:var(--moss2);transform:translateY(-1px)}.btn.ghost{background:transparent;color:var(--moss2);border:1px solid var(--line)}.btn:disabled{opacity:.55;cursor:wait;transform:none}
+input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);color:var(--ink)}:focus-visible{outline:3px solid var(--sage);outline-offset:2px}
+#login{height:100%;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 80% 10%,#d7e5dc,transparent 45%),var(--mist)}#login form{width:390px;max-width:100%;display:grid;gap:14px;padding:34px;background:var(--paper);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}h1{font-family:Fraunces,Georgia,serif;font-weight:500;margin:0}.tagline{color:var(--muted);font-size:14px;margin:-5px 0 8px}.err{color:var(--err);font-size:14px;min-height:20px}
+#app{display:none;height:100%;grid-template-columns:230px 360px minmax(0,1fr);overflow:hidden}#side{background:var(--moss);color:#e5eee8;padding:22px 14px;display:flex;flex-direction:column;gap:10px}.logo{font-family:Fraunces,serif;font-size:25px;padding:0 10px 12px}.account{font-size:12px;color:#bcd1c3;padding:0 10px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#side #nw{width:100%;background:#fff;color:var(--moss);margin-bottom:6px}.folder-list{display:grid;gap:3px}#side button.f{text-align:left;background:none;border:0;color:inherit;padding:11px 12px;border-radius:9px;cursor:pointer;min-height:42px}#side button.f.on,#side button.f:hover{background:rgba(255,255,255,.14)}
+#list{background:var(--paper);border-right:1px solid var(--line);overflow:auto;min-width:0}.list-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:20px 16px 12px;position:sticky;top:0;background:var(--paper);z-index:1}.list-head h2{font-size:17px;margin:0}.count{color:var(--muted);font-size:12px}.menu,.drawer-close{display:none}.list-body{min-height:calc(100% - 65px)}.it{padding:14px 16px;border-top:1px solid var(--line);cursor:pointer;min-height:78px}.it:hover,.it.on{background:var(--mist)}.it .a{display:flex;justify-content:space-between;gap:8px;font-size:14px}.it .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.it.new .n,.it.new .s{font-weight:700}.it .s{font-size:14px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px}.meta{color:var(--muted);font-size:14px;line-height:1.65}.date{font-size:12px;white-space:nowrap}
+#read{padding:28px clamp(20px,4vw,56px);overflow:auto;display:flex;flex-direction:column;gap:14px;min-width:0}.read-top{display:flex;gap:8px;align-items:center;min-height:40px}.read-title{font-size:clamp(22px,3vw,30px);overflow-wrap:anywhere}.read-actions{display:flex;gap:8px;margin-left:auto}.read-empty{margin:auto;text-align:center;color:var(--muted)}#read iframe{flex:1;min-height:360px;border:1px solid var(--line);border-radius:10px;background:#fff;width:100%}
+#dlg{border:0;border-radius:15px;width:560px;max-width:94vw;padding:25px;box-shadow:var(--shadow)}#dlg::backdrop{background:#15241b66;backdrop-filter:blur(2px)}#dlg form{display:grid;gap:12px}.modal-title{font-size:23px}.dialog-actions{display:flex;gap:8px;justify-content:flex-end}.mobile-only{display:none}
+#side{overflow:auto}
+#side .err{color:#ffd8cf}
+#side .btn.ghost{color:inherit}
+@media(max-width:900px){
+  #app{grid-template-columns:220px minmax(0,1fr)}
+  #list{grid-column:2}
+  #read{display:none}
+  #app.reading{grid-template-columns:minmax(0,1fr)}
+  #app.reading #side,#app.reading #list{display:none}
+  #app.reading #read{display:flex}
+  .mobile-only{display:inline-flex;align-items:center}
+}
+@media(max-width:600px){
+  #app{grid-template-columns:minmax(0,1fr)}
+  #side{display:none}
+  #app.folders-open #side{display:flex}
+  #app.folders-open #list{display:none}
+  .side-head{display:flex;align-items:center}
+  .logo{padding-bottom:0}
+  .drawer-close{display:block;margin-left:auto;background:none;border:1px solid #ffffff55;color:#fff;border-radius:8px;padding:5px 10px;cursor:pointer}
+  #list{grid-column:1;border:0}
+  .list-head{padding-top:14px}
+  .menu{display:inline-flex;align-items:center;padding:0 11px;min-height:40px}
+  #read{padding:18px 16px}
+  #read iframe{min-height:300px}
+  .read-top{flex-wrap:wrap}
+}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div id="login"><form id="lf"><h1>Gaia Mail</h1><p class="tagline">Không gian thư gọn gàng cho công việc mỗi ngày.</p>
+<label>Email<input id="em" type="email" value="info@gaiacosmetics.vn" autocomplete="username" required></label>
+<label>Mật khẩu<input id="pw" type="password" autocomplete="current-password" required></label>
+<div class="err" id="le" role="alert" aria-live="polite"></div><button class="btn" id="login-btn">Đăng nhập</button></form></div>
+<main id="app">
+<nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account" id="account"></div><button class="btn" id="nw">＋ Soạn thư</button><div class="folder-list" id="fl"></div></nav>
+<section id="list" aria-label="Danh sách thư"><header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><span class="count" id="list-count"></span></header><div class="list-body" id="list-body" tabindex="-1"></div></section>
+<section id="read" aria-live="polite"><div class="read-top"><button class="btn ghost mobile-only" id="back">← Danh sách</button><div class="read-actions"><button class="btn" id="rp" disabled>Trả lời</button><button class="btn ghost" id="dl" disabled>Xóa</button></div></div><div class="read-empty"><h2>Chào mừng bạn</h2><p>Chọn một thư để đọc.</p></div></section>
+</main>
+<dialog id="dlg"><form id="cf"><h1 class="modal-title">Thư mới</h1><label>Đến<input id="to" type="email" placeholder="email@example.com" required></label><label>Tiêu đề<input id="su" placeholder="Tiêu đề"></label><label>Nội dung<textarea id="bo" rows="10" placeholder="Viết nội dung thư…"></textarea></label><div class="err" id="ce" role="alert"></div><div class="dialog-actions"><button type="button" class="btn ghost" id="cc">Hủy</button><button class="btn" id="send-btn">Gửi thư</button></div></form></dialog>
+<script>
+const $ = selector => document.querySelector(selector);
+const esc = value => String(value ?? '').replace(/[&<>"]/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[character]));
+const label = {INBOX:'Hộp thư đến',Sent:'Đã gửi',Trash:'Thùng rác',Drafts:'Thư nháp',Junk:'Thư rác',spam:'Thư rác'};
+const nice = name => label[name.replace(/^INBOX\./,'')] || name.replace(/^INBOX\./,'');
+const dateFormat = new Intl.DateTimeFormat('vi-VN', {dateStyle:'short', timeStyle:'short'});
+const fmt = date => date ? dateFormat.format(new Date(date)) : '';
+let folder = 'INBOX';
+let cur = null;
+let foldersCache = [];
+let listRequest = 0;
+let messageRequest = 0;
+let listAbort = null;
+let messageAbort = null;
+let deletingMessage = null;
+let sendPending = false;
+
+async function api(path, body, signal) {
+  const init = {signal};
+  if (body) {
+    init.method = 'POST';
+    init.headers = {'Content-Type':'application/json'};
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch('/api/' + path, init);
+  if (!response.ok) throw new Error(await response.text());
+  return response.json();
+}
+
+function setBusy(element, busy) {
+  element.disabled = busy;
+  element.setAttribute('aria-busy', String(busy));
+}
+
+function focusListOrToggle() {
+  const selected = $('#list-body .it.on');
+  const mobile = window.matchMedia('(max-width: 600px)').matches;
+  (selected || (mobile ? $('#folder-toggle') : $('#list-body'))).focus();
+}
+
+function showList() {
+  if (messageAbort) messageAbort.abort();
+  messageRequest++;
+  $('#app').classList.remove('reading', 'folders-open');
+  focusListOrToggle();
+}
+
+function closeDrawer() {
+  $('#app').classList.remove('folders-open');
+  $('#folder-toggle').focus();
+}
+
+function clearReaderContent() {
+  $('#read').querySelectorAll(':scope > :not(.read-top)').forEach(element => element.remove());
+}
+
+function resetReader() {
+  cur = null;
+  $('#rp').disabled = true;
+  $('#dl').disabled = true;
+  clearReaderContent();
+  $('#read').insertAdjacentHTML('beforeend', '<div class="read-empty"><h2>Chào mừng bạn</h2><p>Chọn một thư để đọc.</p></div>');
+}
+
+function renderFolderError() {
+  $('#fl').innerHTML = `<div class="err" style="padding:8px 10px" role="alert">Không tải được thư mục.<br><button class="btn ghost" id="retry-folders" type="button">Thử lại</button></div>`;
+  $('#retry-folders').onclick = folders;
+}
+
+async function folders() {
+  $('#fl').innerHTML = '<span class="meta" style="padding:8px 10px;color:#d5e4da">Đang tải thư mục…</span>';
+  try {
+    foldersCache = await api('folders');
+    renderFolders();
+  } catch {
+    renderFolderError();
+  }
+}
+
+function renderFolders() {
+  $('#fl').innerHTML = foldersCache.map(name =>
+    `<button class="f${name === folder ? ' on' : ''}" aria-current="${name === folder ? 'page' : 'false'}" data-f="${esc(name)}">${esc(nice(name))}</button>`
+  ).join('');
+}
+
+function updateFolderSelection() {
+  for (const button of $('#fl').querySelectorAll('.f')) {
+    const selected = button.dataset.f === folder;
+    button.classList.toggle('on', selected);
+    button.setAttribute('aria-current', selected ? 'page' : 'false');
+  }
+}
+
+async function load() {
+  const request = ++listRequest;
+  if (listAbort) listAbort.abort();
+  listAbort = new AbortController();
+  $('#list-title').textContent = nice(folder);
+  $('#list-count').textContent = '';
+  $('#list-body').innerHTML = '<p class="meta" style="padding:22px">Đang tải thư…</p>';
+  try {
+    const result = await api('list?folder=' + encodeURIComponent(folder), null, listAbort.signal);
+    if (request !== listRequest) return;
+    $('#list-count').textContent = `${result.items.length} thư`;
+    $('#list-body').innerHTML = result.items.length ? result.items.map(message =>
+      `<article class="it${message.seen ? '' : ' new'}" tabindex="0" role="button" data-u="${message.uid}">
+        <div class="a"><span class="n">${esc(message.from.replace(/<.*>/,'').trim() || message.from)}</span><span class="meta date">${fmt(message.date)}</span></div>
+        <div class="s">${esc(message.subject)}</div>
+      </article>`).join('') : '<p class="meta" style="padding:22px">Thư mục trống.</p>';
+  } catch (error) {
+    if (error.name !== 'AbortError' && request === listRequest) {
+      $('#list-body').innerHTML = `<div class="err" style="padding:22px" role="alert">Không tải được thư: ${esc(error.message)}<br><button class="btn ghost" id="retry-list" type="button">Thử lại</button></div>`;
+      $('#retry-list').onclick = load;
+    }
+  }
+}
+
+async function openMessage(item) {
+  const selectedFolder = folder;
+  const selectedUid = Number(item.dataset.u);
+  if (deletingMessage?.folder === selectedFolder && deletingMessage.uid === selectedUid) return;
+  const request = ++messageRequest;
+  cur = null;
+  if (messageAbort) messageAbort.abort();
+  messageAbort = new AbortController();
+  document.querySelectorAll('.it.on').forEach(element => element.classList.remove('on'));
+  item.classList.add('on');
+  $('#app').classList.add('reading');
+  clearReaderContent();
+  $('#read').insertAdjacentHTML('beforeend', '<p class="meta reader-state">Đang mở thư…</p>');
+  $('#rp').disabled = true;
+  $('#dl').disabled = true;
+  if ($('#back').getClientRects().length) $('#back').focus();
+  try {
+    const message = await api(`message?folder=${encodeURIComponent(selectedFolder)}&uid=${selectedUid}`, null, messageAbort.signal);
+    if (request !== messageRequest || selectedFolder !== folder) return;
+    cur = {...message, uid:selectedUid, folder:selectedFolder};
+    item.classList.remove('new');
+    $('#read').querySelector('.reader-state')?.remove();
+    const body = message.html || `<pre style="white-space:pre-wrap;font-family:inherit">${esc(message.text || '')}</pre>`;
+    $('#read').insertAdjacentHTML('beforeend',
+      `<h1 class="read-title">${esc(message.subject)}</h1><div class="meta">Từ: ${esc(message.from)}<br>Đến: ${esc(message.to)}<br>${fmt(message.date)}${message.attachments.length ? '<br>Đính kèm: ' + esc(message.attachments.join(', ')) : ''}</div><iframe title="Nội dung thư" sandbox="" referrerpolicy="no-referrer"></iframe>`);
+    $('#read iframe').srcdoc = '<base target="_blank"><body style="font-family:sans-serif;margin:16px;color:#15241b">' + body;
+    $('#rp').disabled = false;
+    $('#dl').disabled = Boolean(deletingMessage);
+  } catch (error) {
+    if (error.name !== 'AbortError' && request === messageRequest) {
+      $('#read').querySelector('.reader-state')?.remove();
+      $('#read').insertAdjacentHTML('beforeend', `<p class="err reader-state" role="alert">Không mở được thư: ${esc(error.message)}</p>`);
+    }
+  }
+}
+
+async function deleteCurrent() {
+  if (deletingMessage || !cur) return;
+  if (!confirm('Xóa thư này?')) return;
+  const target = cur;
+  deletingMessage = target;
+  setBusy($('#dl'), true);
+  $('#read .delete-error')?.remove();
+  try {
+    await api('delete', {folder:target.folder, uid:target.uid});
+    if (folder !== target.folder) return;
+    if (cur?.uid === target.uid) {
+      resetReader();
+      const loading = load();
+      showList();
+      await loading;
+      return;
+    }
+    const row = $('#list-body').querySelector(`[data-u="${target.uid}"]`);
+    if (!row) return;
+    row.remove();
+    const remaining = $('#list-body').querySelectorAll('.it').length;
+    if (remaining) $('#list-count').textContent = `${remaining} thư`;
+    else await load();
+  } catch (error) {
+    if (cur?.folder === target.folder && cur.uid === target.uid) {
+      $('#read').insertAdjacentHTML('beforeend', `<p class="err reader-state delete-error" role="alert">Không thể xóa thư: ${esc(error.message)}</p>`);
+    }
+  } finally {
+    deletingMessage = null;
+    setBusy($('#dl'), false);
+    $('#dl').disabled = !cur;
+  }
+}
+
+function compose(to = '', subject = '') {
+  if (sendPending) return;
+  $('#to').value = to;
+  $('#su').value = subject;
+  $('#bo').value = '';
+  $('#ce').textContent = '';
+  $('#dlg').showModal();
+  $('#to').focus();
+}
+
+$('#lf').onsubmit = async event => {
+  event.preventDefault();
+  const button = $('#login-btn');
+  if (button.disabled) return;
+  const email = $('#em').value.trim();
+  setBusy(button, true);
+  $('#le').textContent = '';
+  try {
+    await api('login', {email, password:$('#pw').value});
+    $('#pw').value = '';
+    $('#account').textContent = email;
+    $('#login').style.display = 'none';
+    $('#app').style.display = 'grid';
+    focusListOrToggle();
+    await Promise.all([folders(), load()]);
+  } catch (error) {
+    $('#le').textContent = 'Không đăng nhập được: ' + error.message;
+  } finally {
+    setBusy(button, false);
+  }
+};
+
+$('#folder-toggle').onclick = () => {
+  $('#app').classList.add('folders-open');
+  $('#drawer-close').focus();
+};
+$('#drawer-close').onclick = closeDrawer;
+$('#fl').onclick = event => {
+  const button = event.target.closest('.f');
+  if (!button) return;
+  $('#app').classList.remove('folders-open');
+  if (button.dataset.f === folder) {
+    if ($('#folder-toggle').getClientRects().length) $('#folder-toggle').focus();
+    return;
+  }
+  folder = button.dataset.f;
+  resetReader();
+  updateFolderSelection();
+  load();
+  showList();
+};
+$('#list-body').onclick = event => {
+  const item = event.target.closest('.it');
+  if (item) openMessage(item);
+};
+$('#list-body').onkeydown = event => {
+  const item = event.target.closest('.it');
+  if (item && (event.key === 'Enter' || event.key === ' ')) {
+    event.preventDefault();
+    openMessage(item);
+  }
+};
+$('#back').onclick = () => {
+  showList();
+  resetReader();
+};
+$('#rp').onclick = () => {
+  if (cur) compose((cur.from.match(/<([^>]+)>/) || [])[1] || cur.from, 'Re: ' + cur.subject);
+};
+$('#dl').onclick = deleteCurrent;
+$('#nw').onclick = () => compose();
+$('#cc').onclick = () => { if (!sendPending) $('#dlg').close(); };
+$('#dlg').addEventListener('cancel', event => { if (sendPending) event.preventDefault(); });
+$('#cf').onsubmit = async event => {
+  event.preventDefault();
+  if (sendPending) return;
+  sendPending = true;
+  setBusy($('#send-btn'), true);
+  setBusy($('#cc'), true);
+  $('#ce').textContent = '';
+  try {
+    await api('send', {to:$('#to').value.trim(), subject:$('#su').value, body:$('#bo').value});
+    $('#dlg').close();
+  } catch (error) {
+    $('#ce').textContent = 'Chưa gửi được: ' + error.message;
+  } finally {
+    sendPending = false;
+    setBusy($('#send-btn'), false);
+    setBusy($('#cc'), false);
+  }
+};
+</script>
+</body></html>
