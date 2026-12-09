@@ -202,6 +202,8 @@ function checkUidValidity(mailbox, expected) {
 }
 
 const messageEnvelope = { uid: true, flags: true, envelope: true };
+const messagePreviewBytes = 256 * 1024;
+const maxDisplayPartBytes = 1024 * 1024;
 const inlineImage = /^data:image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/]+={0,2}$/i;
 const mailHtmlOptions = {
   allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img', 'font'],
@@ -370,15 +372,64 @@ app.get('/api/list', wrap(req => {
   }));
 }));
 
+function detachableParts(structure) {
+  if (structure?.type !== 'multipart/mixed' || !structure.childNodes || structure.childNodes.length < 2) return null;
+  const [display, ...files] = structure.childNodes;
+  if (!/^[1-9]\d*(?:\.[1-9]\d*)*$/.test(display.part || '') ||
+      !['text/plain', 'text/html', 'multipart/alternative', 'multipart/related'].includes(display.type) ||
+      display.disposition === 'attachment' ||
+      (display.size != null && display.size > maxDisplayPartBytes) ||
+      files.some(file => file.disposition !== 'attachment' || file.id ||
+        file.childNodes?.length || file.type?.startsWith('message/'))) return null;
+  return { display, files };
+}
+
+async function readMessageContent(client, uid, message) {
+  if (message.source && message.source.length === message.size) return { source: message.source };
+
+  const parts = detachableParts(message.bodyStructure);
+  if (parts && message.envelope) {
+    const part = parts.display.part;
+    const header = `${part}.mime`;
+    const result = await client.fetchOne(uid, {
+      bodyParts: [header, { key: part, start: 0, maxLength: maxDisplayPartBytes + 1 }],
+    }, { uid: true });
+    const mime = result?.bodyParts?.get(header);
+    const body = result?.bodyParts?.get(part);
+    if (mime?.length && body && body.length <= maxDisplayPartBytes) {
+      // Parse the display part with its original MIME headers, including the
+      // charset and any nested inline images, without fetching separate files.
+      const headers = Buffer.from(mime.toString('latin1').trimEnd(), 'latin1');
+      const source = Buffer.concat([
+        Buffer.from('MIME-Version: 1.0\r\n'), headers, Buffer.from('\r\n\r\n'), body,
+      ]);
+      return {
+        source,
+        envelope: message.envelope,
+        attachments: parts.files.map(file => file.dispositionParameters?.filename || file.parameters?.name || 'tệp'),
+      };
+    }
+  }
+  const full = await client.fetchOne(uid, { source: true }, { uid: true });
+  return { source: full?.source };
+}
+
 app.get('/api/message', wrap(req => withImap(async c => {
   const uid = parseUid(req.query.uid);
   if (!uid) throw new Error('UID không hợp lệ');
-  let source;
+  let content;
   const lock = await c.getMailboxLock(req.query.folder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
   try {
     checkUidValidity(c.mailbox, req.query.uidValidity);
-    const msg = await c.fetchOne(uid, { source: true, flags: true }, { uid: true });
-    if (!msg) {
+    const msg = await c.fetchOne(uid, {
+      source: { start: 0, maxLength: messagePreviewBytes },
+      size: true,
+      envelope: true,
+      bodyStructure: true,
+      flags: true,
+    }, { uid: true });
+    if (msg) content = await readMessageContent(c, uid, msg);
+    if (!content?.source) {
       const error = new Error('Message not found');
       error.code = 'MESSAGE_NOT_FOUND';
       throw error;
@@ -386,14 +437,17 @@ app.get('/api/message', wrap(req => withImap(async c => {
     if (!msg.flags?.has('\\Seen')) {
       await c.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
     }
-    source = msg.source;
   } finally { lock.release(); }
-  const p = await simpleParser(source);
+  const p = await simpleParser(content.source);
   const html = p.html ? sanitizeHtml(p.html, mailHtmlOptions) : null;
+  const envelope = content.envelope;
   return {
-    from: p.from?.text || '', to: p.to?.text || '', subject: p.subject || '',
-    date: p.date || null, html, text: p.text || '',
-    attachments: (p.attachments || []).map(a => a.filename || 'tệp')
+    from: envelope ? fmtAddr(envelope.from) : p.from?.text || '',
+    to: envelope ? fmtAddr(envelope.to) : p.to?.text || '',
+    subject: (envelope ? envelope.subject : p.subject) || '',
+    date: (envelope ? envelope.date : p.date) || null,
+    html, text: p.text || '',
+    attachments: (p.attachments || []).map(a => a.filename || 'tệp').concat(content.attachments || []),
   };
 })));
 
