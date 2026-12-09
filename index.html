@@ -115,6 +115,7 @@ const listMaxAge = 60_000;
 const deviceMaxAge = 7 * 24 * 60 * 60_000;
 const cachedMessageLimit = 300;
 const listCacheKey = name => `list:${name}`;
+const messageTimeout = 30_000;
 
 function restoreDeviceCache(cacheId) {
   if (typeof cacheId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(cacheId)) return;
@@ -480,18 +481,21 @@ function applyDateFilter(filter) {
   load();
 }
 
-async function openMessage(item) {
+async function openMessage(selectedUid) {
   const generation = authGeneration;
   const selectedFolder = folder;
-  const selectedUid = Number(item.dataset.u);
   const uidValidity = activeList?.uidValidity;
   if (deletingMessage?.folder === selectedFolder && deletingMessage.uid === selectedUid) return;
   const request = ++messageRequest;
   cur = null;
   if (messageAbort) messageAbort.abort();
-  messageAbort = new AbortController();
+  const controller = new AbortController();
+  messageAbort = controller;
+  const timeout = setTimeout(() => {
+    controller.abort(new DOMException('Máy chủ thư phản hồi quá chậm.', 'TimeoutError'));
+  }, messageTimeout);
   document.querySelectorAll('.it.on').forEach(element => element.classList.remove('on'));
-  item.classList.add('on');
+  $('#list-body').querySelector(`[data-u="${selectedUid}"]`)?.classList.add('on');
   $('#app').classList.add('reading');
   clearReaderContent();
   $('#read').insertAdjacentHTML('beforeend', '<p class="meta reader-state">Đang mở thư…</p>');
@@ -501,7 +505,7 @@ async function openMessage(item) {
   try {
     const query = new URLSearchParams({ folder: selectedFolder, uid: selectedUid });
     if (uidValidity) query.set('uidValidity', uidValidity);
-    const message = await api(`message?${query}`, null, messageAbort.signal);
+    const message = await api(`message?${query}`, null, controller.signal);
     if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) return;
     if (uidValidity && activeList?.uidValidity !== uidValidity) {
       $('#read .reader-state').textContent = 'Hộp thư đã thay đổi. Hãy chọn lại thư.';
@@ -545,7 +549,17 @@ async function openMessage(item) {
       }
       $('#read').querySelector('.reader-state')?.remove();
       $('#read').insertAdjacentHTML('beforeend', `<p class="err reader-state" role="alert">Không mở được thư: ${esc(error.message)}</p>`);
+      if (error.status !== 409 && error.status !== 404) {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'btn ghost';
+        retry.textContent = 'Thử mở lại thư';
+        retry.onclick = () => openMessage(selectedUid);
+        $('#read').append(retry);
+      }
     }
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -694,13 +708,13 @@ $('#fl').onclick = event => {
 };
 $('#list-body').onclick = event => {
   const item = event.target.closest('.it');
-  if (item) openMessage(item);
+  if (item) openMessage(Number(item.dataset.u));
 };
 $('#list-body').onkeydown = event => {
   const item = event.target.closest('.it');
   if (item && (event.key === 'Enter' || event.key === ' ')) {
     event.preventDefault();
-    openMessage(item);
+    openMessage(Number(item.dataset.u));
   }
 };
 $('#back').onclick = () => {

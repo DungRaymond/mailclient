@@ -32,6 +32,8 @@ const COOKIE = secureCookie ? '__Host-mail_session' : 'mail_session';
 const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: secureCookie, path: '/' };
 let failedLogins = [];
 const PAGE_SIZE = 30;
+const IMAP_TIMEOUT = 20_000;
+const MAILBOX_LOCK_TIMEOUT = 8_000;
 const folderKey = folder => /^inbox$/i.test(folder) ? 'INBOX' : folder;
 const MAX_UID = 0xffffffff;
 const parseUid = value => {
@@ -91,6 +93,9 @@ const wrap = fn => async (req, res) => {
     if (error.code === 'MESSAGE_NOT_FOUND') {
       return res.status(404).json({ error: 'Không tìm thấy thư.' });
     }
+    if (['ETIMEOUT', 'ETIMEDOUT', 'CONNECT_TIMEOUT', 'GREETING_TIMEOUT', 'LockTimeout'].includes(error.code)) {
+      return res.status(504).json({ error: 'Máy chủ thư phản hồi quá chậm. Hãy thử lại.' });
+    }
     res.status(400).json({ error: 'Yêu cầu không thành công' });
   }
 };
@@ -133,7 +138,17 @@ function issueSession(req, res) {
 function need() { if (!creds) throw new Error('Mailbox configuration unavailable'); return creds; }
 
 async function connectImap(c) {
-  const client = new ImapFlow({ host: HOST, port: 993, secure: true, auth: { user: c.user, pass: c.pass }, logger: false });
+  const client = new ImapFlow({
+    host: HOST,
+    port: 993,
+    secure: true,
+    auth: { user: c.user, pass: c.pass },
+    logger: false,
+    // The app reads on demand; a shared connection does not need to enter IDLE.
+    disableAutoIdle: true,
+    connectionTimeout: IMAP_TIMEOUT,
+    socketTimeout: IMAP_TIMEOUT,
+  });
   const discardIfCurrent = () => {
     if (imap === client) imap = null;
   };
@@ -359,7 +374,7 @@ app.get('/api/message', wrap(req => withImap(async c => {
   const uid = parseUid(req.query.uid);
   if (!uid) throw new Error('UID không hợp lệ');
   let source;
-  const lock = await c.getMailboxLock(req.query.folder);
+  const lock = await c.getMailboxLock(req.query.folder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
   try {
     checkUidValidity(c.mailbox, req.query.uidValidity);
     const msg = await c.fetchOne(uid, { source: true, flags: true }, { uid: true });
