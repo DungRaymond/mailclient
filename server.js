@@ -5,6 +5,7 @@ const { simpleParser } = require('mailparser');
 const nodemailer = require('nodemailer');
 const sanitizeHtml = require('./generated/sanitize-html.cjs');
 const crypto = require('crypto');
+const db = require('./db');
 
 const HOST = process.env.MAIL_HOST || 'mail.gaiacosmetics.vn';
 const PORT = 3000;
@@ -467,7 +468,154 @@ app.post('/api/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/folders', wrap(() => withImap(async client => (await client.list()).map(folder => folder.path), { retry: true })));
+const SYNC_INITIAL_LIMIT = 150;
+const SYNC_RECENT_WINDOW = 60;
+const useDb = () => Boolean(db.isEnabled() && cacheId);
+
+async function safeDb(label, fn) {
+  if (!useDb()) return null;
+  try {
+    return await fn();
+  } catch (error) {
+    console.error('Neon DB error:', { label, code: error?.code, message: error?.message });
+    return null;
+  }
+}
+
+async function syncFoldersFromImap() {
+  const paths = await withImap(async client => (await client.list()).map(f => f.path), { retry: true });
+  await safeDb('replaceFolders', () => db.replaceFolders(cacheId, paths));
+  return paths;
+}
+
+function mapEnvelopeMessage(message) {
+  return {
+    uid: message.uid,
+    seen: Boolean(message.flags?.has('\\Seen')),
+    from: fmtAddr(message.envelope?.from),
+    to: fmtAddr(message.envelope?.to),
+    subject: message.envelope?.subject || '(không có tiêu đề)',
+    date: message.envelope?.date,
+  };
+}
+
+async function syncFolderFromImap(rawFolder) {
+  const folder = folderKey(rawFolder);
+  const existingMeta = await safeDb('getFolderMeta', () => db.getFolderMeta(cacheId, folder));
+  const maxUid = existingMeta?.uidValidity
+    ? (await safeDb('getMaxUid', () => db.getMaxUid(cacheId, folder, existingMeta.uidValidity))) || 0
+    : 0;
+
+  const imapResult = await withImap(async c => {
+    const lock = await c.getMailboxLock(folder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+    try {
+      const total = c.mailbox.exists;
+      const uidValidity = c.mailbox.uidValidity?.toString() ?? null;
+      const fullSync = !existingMeta?.syncedAt || existingMeta.uidValidity !== uidValidity;
+
+      if (fullSync) {
+        const start = total >= 1 ? Math.max(1, total - SYNC_INITIAL_LIMIT + 1) : 0;
+        const items = [];
+        if (total >= 1) {
+          for await (const message of c.fetch(`${start}:${total}`, messageEnvelope)) {
+            if (Number.isSafeInteger(message.uid)) items.push(mapEnvelopeMessage(message));
+          }
+        }
+        return { fullSync: true, uidValidity, total, start, items };
+      }
+
+      if (total === 0) {
+        return { fullSync: false, empty: true, uidValidity, total: 0 };
+      }
+
+      const newItems = [];
+      const searchRange = maxUid > 0 ? `${maxUid + 1}:*` : '1:*';
+      const foundUids = await c.search({ uid: searchRange }, { uid: true });
+      const newUids = Array.isArray(foundUids) ? foundUids.filter(uid => Number.isSafeInteger(uid) && uid > maxUid) : [];
+      if (newUids.length) {
+        for await (const message of c.fetch(newUids, messageEnvelope, { uid: true })) {
+          if (Number.isSafeInteger(message.uid)) newItems.push(mapEnvelopeMessage(message));
+        }
+      }
+
+      const windowStart = Math.max(1, total - SYNC_RECENT_WINDOW + 1);
+      const windowItems = [];
+      for await (const message of c.fetch(`${windowStart}:${total}`, { uid: true, flags: true })) {
+        if (Number.isSafeInteger(message.uid)) {
+          windowItems.push({ uid: message.uid, seen: Boolean(message.flags?.has('\\Seen')) });
+        }
+      }
+      return { fullSync: false, empty: false, uidValidity, total, newItems, windowItems, windowStart };
+    } finally {
+      lock.release();
+    }
+  }, { retry: true });
+
+  const syncedAt = new Date();
+  if (!useDb() || !imapResult.uidValidity) {
+    return { uidValidity: imapResult.uidValidity, total: imapResult.total, changed: true, syncedAt: syncedAt.toISOString() };
+  }
+
+  if (imapResult.fullSync) {
+    if (existingMeta?.uidValidity && existingMeta.uidValidity !== imapResult.uidValidity) {
+      await safeDb('clearOldValidity', () => db.clearFolderMessages(cacheId, folder, imapResult.uidValidity));
+    }
+    await safeDb('upsertEnvelopes', () => db.upsertEnvelopes(cacheId, folder, imapResult.uidValidity, imapResult.items));
+    let minUid = null;
+    for (const item of imapResult.items) {
+      if (minUid === null || item.uid < minUid) minUid = item.uid;
+    }
+    const fullySynced = imapResult.total === 0 || imapResult.start <= 1;
+    await safeDb('updateFolderMeta', () => db.updateFolderMeta(cacheId, folder, {
+      uidValidity: imapResult.uidValidity,
+      total: imapResult.total,
+      oldestSyncedUid: minUid,
+      fullySynced,
+      syncedAt,
+    }));
+    return { uidValidity: imapResult.uidValidity, total: imapResult.total, changed: true, syncedAt: syncedAt.toISOString() };
+  }
+
+  if (imapResult.empty) {
+    await safeDb('clearEmptyFolder', () => db.clearFolderMessages(cacheId, folder));
+    await safeDb('updateFolderMeta', () => db.updateFolderMeta(cacheId, folder, {
+      uidValidity: imapResult.uidValidity,
+      total: 0,
+      oldestSyncedUid: null,
+      fullySynced: true,
+      syncedAt,
+    }));
+    return { uidValidity: imapResult.uidValidity, total: 0, changed: existingMeta.total !== 0, syncedAt: syncedAt.toISOString() };
+  }
+
+  if (imapResult.newItems.length) {
+    await safeDb('upsertNewEnvelopes', () => db.upsertEnvelopes(cacheId, folder, imapResult.uidValidity, imapResult.newItems));
+  }
+  const reconciled = await safeDb('reconcileRecentWindow', () =>
+    db.reconcileRecentWindow(cacheId, folder, imapResult.uidValidity, imapResult.windowItems, imapResult.windowStart === 1),
+  );
+  let oldestSyncedUid = existingMeta.oldestSyncedUid;
+  for (const item of imapResult.newItems) {
+    if (oldestSyncedUid === null || item.uid < oldestSyncedUid) oldestSyncedUid = item.uid;
+  }
+  await safeDb('updateFolderMeta', () => db.updateFolderMeta(cacheId, folder, {
+    uidValidity: imapResult.uidValidity,
+    total: imapResult.total,
+    oldestSyncedUid,
+    fullySynced: existingMeta.fullySynced,
+    syncedAt,
+  }));
+  const changed = imapResult.newItems.length > 0 || Boolean(reconciled) || imapResult.total !== existingMeta.total;
+  return { uidValidity: imapResult.uidValidity, total: imapResult.total, changed, syncedAt: syncedAt.toISOString() };
+}
+
+app.get('/api/folders', wrap(async req => {
+  if (useDb() && req.query.refresh !== '1') {
+    const cached = await safeDb('getFolders', () => db.getFolders(cacheId));
+    if (Array.isArray(cached) && cached.length) return cached;
+  }
+  return syncFoldersFromImap();
+}));
 
 function parseCalendarDate(value) {
   if (typeof value !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(value) || value.startsWith('0000')) {
@@ -553,7 +701,7 @@ async function readList(c, folder, { page, before, expectedValidity, searchCrite
   } finally { lock.release(); }
 }
 
-app.get('/api/list', wrap(req => {
+app.get('/api/list', wrap(async req => {
   const folder = req.query.folder || 'INBOX';
   const page = Number(req.query.page || 0);
   const before = parseUid(req.query.before);
@@ -561,6 +709,7 @@ app.get('/api/list', wrap(req => {
   const dateTo = parseCalendarDate(req.query.dateTo);
   const account = parseSearchTerm(req.query.account);
   const subject = parseSearchTerm(req.query.subject);
+  const refresh = req.query.refresh === '1';
   if (typeof folder !== 'string' || !Number.isSafeInteger(page) || page < 0 ||
       (req.query.before !== undefined && before === null) ||
       (req.query.dateFrom !== undefined && !dateFrom) ||
@@ -571,12 +720,76 @@ app.get('/api/list', wrap(req => {
   if (account === null || subject === null) {
     throw new Error('Từ khóa tìm kiếm không hợp lệ');
   }
-  return withImap(client => readList(client, folderKey(folder), {
+  const normalizedFolder = folderKey(folder);
+  const searchCriteria = buildSearchCriteria({ dateFrom, dateTo, account, subject });
+  const hasFilter = Boolean(searchCriteria);
+
+  if (useDb()) {
+    let meta = await safeDb('getFolderMeta', () => db.getFolderMeta(cacheId, normalizedFolder));
+    if (req.query.uidValidity && meta?.uidValidity && req.query.uidValidity !== meta.uidValidity) {
+      const err = new Error('Mailbox UIDVALIDITY changed');
+      err.code = 'MAILBOX_CHANGED';
+      throw err;
+    }
+    if (refresh || !meta?.syncedAt) {
+      await syncFolderFromImap(normalizedFolder);
+      meta = await safeDb('getFolderMetaAfterSync', () => db.getFolderMeta(cacheId, normalizedFolder));
+    }
+
+    if (meta?.uidValidity && !(hasFilter && refresh && !meta.fullySynced)) {
+      const dbResult = await safeDb('queryList', () => db.queryList(cacheId, normalizedFolder, {
+        uidValidity: meta.uidValidity,
+        pageSize: PAGE_SIZE,
+        before,
+        dateFrom,
+        dateTo,
+        account,
+        subject,
+      }));
+      if (dbResult) {
+        if (!hasFilter && before !== null && !dbResult.hasMoreInDb && dbResult.items.length < PAGE_SIZE && !meta.fullySynced) {
+          const imapPage = await withImap(client => readList(client, normalizedFolder, {
+            page,
+            before,
+            expectedValidity: meta.uidValidity,
+            searchCriteria: null,
+          }), { retry: true });
+          await safeDb('backfillUpsert', () => db.upsertEnvelopes(cacheId, normalizedFolder, meta.uidValidity, imapPage.items));
+          const oldest = imapPage.items.length ? imapPage.items[imapPage.items.length - 1].uid : meta.oldestSyncedUid;
+          await safeDb('backfillMeta', () => db.updateFolderMeta(cacheId, normalizedFolder, {
+            uidValidity: meta.uidValidity,
+            total: imapPage.total,
+            oldestSyncedUid: oldest,
+            fullySynced: !imapPage.nextBefore,
+            syncedAt: meta.syncedAt || new Date(),
+          }));
+          return imapPage;
+        }
+        const total = dbResult.total !== null ? dbResult.total : meta.total;
+        const canFetchOlderFromImap = !hasFilter && !meta.fullySynced && dbResult.items.length > 0;
+        const nextBefore = dbResult.nextBefore ?? (canFetchOlderFromImap ? dbResult.items[dbResult.items.length - 1].uid : null);
+        return {
+          total,
+          uidValidity: meta.uidValidity,
+          nextBefore,
+          items: dbResult.items,
+          source: 'db',
+          syncedAt: meta.syncedAt,
+        };
+      }
+    }
+  }
+
+  const imapList = await withImap(client => readList(client, normalizedFolder, {
     page,
     before,
     expectedValidity: req.query.uidValidity,
-    searchCriteria: buildSearchCriteria({ dateFrom, dateTo, account, subject }),
+    searchCriteria,
   }), { retry: true });
+  if (useDb() && imapList.uidValidity && imapList.items.length) {
+    await safeDb('upsertFromImapList', () => db.upsertEnvelopes(cacheId, normalizedFolder, imapList.uidValidity, imapList.items));
+  }
+  return imapList;
 }));
 
 const PREFETCH_MAX_UIDS = 5;
@@ -641,16 +854,36 @@ async function parseSanitizedMessage(content) {
   };
 }
 
-app.get('/api/message', wrap(req => {
+app.get('/api/message', wrap(async req => {
   const folder = typeof req.query.folder === 'string' ? req.query.folder.trim() : '';
   const uid = parseUid(req.query.uid);
   if (!folder) throw new Error('Thư mục không hợp lệ');
   if (!uid) throw new Error('UID không hợp lệ');
-  return withImap(async c => {
-    let content;
-    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+  const normalizedFolder = folderKey(folder);
+
+  if (useDb()) {
+    const effectiveValidity = req.query.uidValidity ||
+      (await safeDb('getFolderMeta', () => db.getFolderMeta(cacheId, normalizedFolder)))?.uidValidity;
+    if (effectiveValidity) {
+      const cached = await safeDb('getMessageBody', () => db.getMessageBody(cacheId, normalizedFolder, effectiveValidity, uid));
+      if (cached) {
+        if (!cached.seen) {
+          await safeDb('markSeenOnCacheHit', () => db.markSeen(cacheId, normalizedFolder, effectiveValidity, uid));
+        }
+        return {
+          ...cached.message,
+          ...(cached.seen ? {} : { needsImapSeen: true }),
+        };
+      }
+    }
+  }
+
+  let resolvedUidValidity = req.query.uidValidity || null;
+  const content = await withImap(async c => {
+    let fetchedContent;
+    const lock = await c.getMailboxLock(normalizedFolder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
     try {
-      checkUidValidity(c.mailbox, req.query.uidValidity);
+      resolvedUidValidity = checkUidValidity(c.mailbox, req.query.uidValidity);
       const msg = await c.fetchOne(uid, {
         source: { start: 0, maxLength: messagePreviewBytes },
         size: true,
@@ -658,8 +891,8 @@ app.get('/api/message', wrap(req => {
         bodyStructure: true,
         flags: true,
       }, { uid: true });
-      if (msg) content = await readMessageContent(c, uid, msg);
-      if (!content?.source) {
+      if (msg) fetchedContent = await readMessageContent(c, uid, msg);
+      if (!fetchedContent?.source) {
         const error = new Error('Message not found');
         error.code = 'MESSAGE_NOT_FOUND';
         throw error;
@@ -668,8 +901,14 @@ app.get('/api/message', wrap(req => {
         await c.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
       }
     } finally { lock.release(); }
-    return parseSanitizedMessage(content);
+    return fetchedContent;
   }, { retry: true });
+
+  const parsed = await parseSanitizedMessage(content);
+  if (useDb() && resolvedUidValidity) {
+    await safeDb('saveMessageBody', () => db.saveMessageBody(cacheId, normalizedFolder, resolvedUidValidity, uid, parsed, { seen: true }));
+  }
+  return parsed;
 }));
 
 app.post('/api/prefetch', wrap(async req => {
@@ -689,12 +928,31 @@ app.post('/api/prefetch', wrap(async req => {
       uids.push(uid);
     }
   }
+  const normalizedFolder = folderKey(folder);
+  const messages = {};
+  let missingUids = uids;
+  let resolvedUidValidity = req.body?.uidValidity || null;
+
+  if (useDb() && resolvedUidValidity) {
+    const dbCached = await safeDb('getCachedBodiesBatch', () =>
+      db.getCachedBodiesBatch(cacheId, normalizedFolder, resolvedUidValidity, uids),
+    );
+    if (dbCached) {
+      Object.assign(messages, dbCached);
+      missingUids = uids.filter(uid => !messages[String(uid)]);
+    }
+  }
+
+  if (!missingUids.length) {
+    return { messages };
+  }
+
   const rawItems = await withImap(async c => {
-    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+    const lock = await c.getMailboxLock(normalizedFolder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
     try {
-      checkUidValidity(c.mailbox, req.body?.uidValidity);
+      resolvedUidValidity = checkUidValidity(c.mailbox, req.body?.uidValidity);
       const fetched = [];
-      for await (const msg of c.fetch(uids, {
+      for await (const msg of c.fetch(missingUids, {
         uid: true,
         source: { start: 0, maxLength: messagePreviewBytes },
         size: true,
@@ -715,7 +973,6 @@ app.post('/api/prefetch', wrap(async req => {
     }
   }, { retry: true });
 
-  const messages = {};
   let totalBytes = 0;
   for (const { uid, content } of rawItems) {
     const parsed = await parseSanitizedMessage(content);
@@ -723,40 +980,61 @@ app.post('/api/prefetch', wrap(async req => {
     if (Object.keys(messages).length > 0 && totalBytes + size > PREFETCH_MAX_TOTAL_BYTES) break;
     totalBytes += size;
     messages[String(uid)] = parsed;
+    if (useDb() && resolvedUidValidity) {
+      await safeDb('savePrefetchedBody', () => db.saveMessageBody(cacheId, normalizedFolder, resolvedUidValidity, uid, parsed, { seen: false }));
+    }
   }
   return { messages };
 }));
 
-app.post('/api/seen', wrap(req => {
+app.post('/api/seen', wrap(async req => {
   const folder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : '';
   const uid = parseUid(req.body?.uid);
   if (!folder) throw new Error('Thư mục không hợp lệ');
   if (!uid) throw new Error('UID không hợp lệ');
-  return withImap(async c => {
-    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+  const normalizedFolder = folderKey(folder);
+  let resolvedUidValidity = req.body?.uidValidity || null;
+  await withImap(async c => {
+    const lock = await c.getMailboxLock(normalizedFolder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
     try {
-      checkUidValidity(c.mailbox, req.body?.uidValidity);
+      resolvedUidValidity = checkUidValidity(c.mailbox, req.body?.uidValidity);
       await c.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
-      return { ok: true };
     } finally {
       lock.release();
     }
   }, { retry: true });
+  if (useDb() && resolvedUidValidity) {
+    await safeDb('markSeen', () => db.markSeen(cacheId, normalizedFolder, resolvedUidValidity, uid));
+  }
+  return { ok: true };
 }));
 
-app.post('/api/delete', wrap(req => {
+app.post('/api/sync', wrap(async req => {
+  const rawFolder = typeof req.body?.folder === 'string' && req.body.folder.trim()
+    ? req.body.folder.trim() : 'INBOX';
+  if (!useDb()) return { ok: true, synced: false };
+  const result = await syncFolderFromImap(rawFolder);
+  return { ok: true, synced: true, ...result };
+}));
+
+app.post('/api/delete', wrap(async req => {
   const folder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : '';
   const uid = parseUid(req.body?.uid);
   if (!folder) throw new Error('Thư mục không hợp lệ');
   if (!uid) throw new Error('UID không hợp lệ');
-  return withImap(async c => {
-    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+  const normalizedFolder = folderKey(folder);
+  let resolvedUidValidity = req.body?.uidValidity || null;
+  await withImap(async c => {
+    const lock = await c.getMailboxLock(normalizedFolder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
     try {
-      checkUidValidity(c.mailbox, req.body.uidValidity);
+      resolvedUidValidity = checkUidValidity(c.mailbox, req.body.uidValidity);
       if (!await c.messageDelete(uid, { uid: true })) throw new Error('Không thể xóa thư');
-      return { ok: true };
     } finally { lock.release(); }
   });
+  if (useDb() && resolvedUidValidity) {
+    await safeDb('deleteMessage', () => db.deleteMessage(cacheId, normalizedFolder, resolvedUidValidity, uid));
+  }
+  return { ok: true };
 }));
 
 function parseComposePayload(rawBody) {
@@ -892,11 +1170,11 @@ async function attemptSaveToSent({ raw, messageId, date, checkExisting }) {
         try {
           const existing = await client.search({ header: { 'message-id': messageId } }, { uid: true });
           if (Array.isArray(existing) && existing.length > 0) {
-            return { saved: true, sentFolder: destination, alreadySaved: true };
+            return { saved: true, sentFolder: destination, alreadySaved: true, uid: existing[0] };
           }
           const result = await client.append(destination, raw, ['\\Seen'], sentDate);
           return result
-            ? { saved: true, sentFolder: destination }
+            ? { saved: true, sentFolder: destination, uid: result.uid || null, uidValidity: result.uidValidity?.toString() ?? null }
             : { saved: false, reason: 'imap_error', retryable: true };
         } finally {
           lock.release();
@@ -904,7 +1182,7 @@ async function attemptSaveToSent({ raw, messageId, date, checkExisting }) {
       }
       const result = await client.append(destination, raw, ['\\Seen'], sentDate);
       return result
-        ? { saved: true, sentFolder: destination }
+        ? { saved: true, sentFolder: destination, uid: result.uid || null, uidValidity: result.uidValidity?.toString() ?? null }
         : { saved: false, reason: 'imap_error', retryable: true };
     } catch (error) {
       if (isStaleImapError(client, error)) discardImap(client);
@@ -998,6 +1276,26 @@ async function saveMessageToSent({
   return Promise.race([runPromise, deadlinePromise]);
 }
 
+async function saveSentCopyToDb({ from, canonical, date, outcome }) {
+  if (!useDb() || !outcome?.sentFolder || !Number.isSafeInteger(outcome.uid)) return;
+  const sentFolder = folderKey(outcome.sentFolder);
+  const uidValidity = outcome.uidValidity ||
+    (await safeDb('getSentFolderMeta', () => db.getFolderMeta(cacheId, sentFolder)))?.uidValidity;
+  if (!uidValidity) return;
+  await safeDb('saveSentToDb', () => db.saveMessageBody(cacheId, sentFolder, uidValidity, outcome.uid, {
+    from,
+    to: canonical.to,
+    subject: canonical.subject,
+    date,
+    html: null,
+    text: canonical.body,
+    attachments: canonical.attachments.map(a => a.filename),
+  }, { seen: true }));
+  if (!outcome.alreadySaved) {
+    await safeDb('incrementSentTotal', () => db.incrementFolderTotal(cacheId, sentFolder, 1));
+  }
+}
+
 app.post('/api/send', wrap(async req => {
   const c = need();
   const { canonical, mailAttachments } = parseComposePayload(req.body);
@@ -1022,6 +1320,7 @@ app.post('/api/send', wrap(async req => {
     deadlineMs: SAVE_SENT_INLINE_DEADLINE_MS,
   });
   if (outcome.saved) {
+    await saveSentCopyToDb({ from: c.user, canonical, date, outcome });
     return { ok: true, saved: true, sentFolder: outcome.sentFolder };
   }
   return {
@@ -1060,6 +1359,7 @@ app.post('/api/save-sent', wrap(async req => {
     inlineRetry: false,
   });
   if (outcome.saved) {
+    await saveSentCopyToDb({ from: c.user, canonical, date, outcome });
     return {
       ok: true,
       saved: true,

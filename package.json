@@ -9,6 +9,7 @@
     "start": "node server.js"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "express": "^4.19.2",
     "imapflow": "^1.0.164",
     "mailparser": "^3.7.1",

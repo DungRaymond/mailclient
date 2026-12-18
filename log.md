@@ -60,6 +60,10 @@
 - **Tìm kiếm IMAP (`server.js`, `index.html`):** Bổ sung ô tìm kiếm theo tài khoản (`OR FROM/TO`) và tên tiêu đề (`SUBJECT`) trên `/api/list` (`parseSearchTerm`, `buildSearchCriteria`), kết hợp được với bộ lọc ngày và phân trang `loadOlder` mà không ghi đè cache danh sách mặc định.
 - **Tinh chỉnh E-Ink:** Chuyển font sang `"Helvetica Neue", Helvetica, Arial, sans-serif` và đổi `--highlight` sang `#E8E4DC` dịu mắt hơn.
 
+### Tích hợp Neon Postgres Mirror & Delta-Sync (2026-12-18)
+- **Tầng DB (`db.js`, `@neondatabase/serverless`):** Thêm 2 bảng `mail_folders` và `mail_messages` (tự tạo qua `ensureSchema()`), hỗ trợ đọc danh sách, tìm kiếm `ILIKE`, đọc/ghi nội dung HTML đã làm sạch (`<= 1 MB`/thư), cập nhật cờ `\Seen`, xóa thư và đối chiếu cửa sổ gần nhất (`reconcileRecentWindow`).
+- **Tích hợp `server.js` & `index.html`:** `/api/folders`, `/api/list`, `/api/message` và `/api/prefetch` ưu tiên đọc từ Neon (không chờ IMAP); thêm `POST /api/sync` để client đồng bộ tăng dần ở nền khi dữ liệu cũ hơn `60s` (`listMaxAge`), đồng thời giữ nguyên fallback sang IMAP nếu DB chưa cấu hình hoặc lỗi tạm thời.
+
 ---
 
 ### Các điểm hạn chế đã biết (Backlog / Lưu ý)

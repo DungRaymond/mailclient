@@ -204,11 +204,12 @@ const messageBodyCache = new Map();
 const idbName = 'gaia-mail-bodies-v1';
 const idbStore = 'messages';
 const idbBodyLimit = 100;
-const prefetchBatchSize = 5;
-const prefetchDelay = 600;
+const prefetchBatchSize = 3;
+const prefetchDelay = 1_200;
 let bodyDbPromise = null;
 let prefetchTimer = null;
 let prefetchAbort = null;
+const bgSyncInFlight = new Set();
 const sentFolderNames = new Set(['sent', 'sent mail', 'sent items', 'sent messages', 'đã gửi', 'da gui']);
 const isSentFolder = name => {
   const leaf = String(name || '').replace(/^INBOX\./i, '').split(/[./]/).pop().trim().toLocaleLowerCase();
@@ -1040,7 +1041,7 @@ async function folders(refresh = false) {
     $('#fl').innerHTML = '<span class="meta" style="padding:8px 10px">Đang tải thư mục…</span>';
   }
   try {
-    const result = await api('folders');
+    const result = await api(refresh ? 'folders?refresh=1' : 'folders');
     if (generation !== authGeneration || request !== foldersRequest) return;
     foldersCache = result;
     if (revision === cacheRevision) rememberEntry('folders', result);
@@ -1141,7 +1142,23 @@ function listQuery(folder, filter, search = noSearchFilter) {
   return query;
 }
 
-async function load(refresh = false) {
+async function syncFolderInBackground(targetFolder) {
+  if (!targetFolder || bgSyncInFlight.has(targetFolder)) return;
+  const generation = authGeneration;
+  bgSyncInFlight.add(targetFolder);
+  try {
+    const res = await api('sync', { folder: targetFolder });
+    if (generation !== authGeneration) return;
+    if (res?.changed && folder === targetFolder && dateFilter === noDateFilter && searchFilter === noSearchFilter) {
+      load(false, { allowBgSync: false });
+    }
+  } catch { /* background sync is best-effort */ }
+  finally {
+    bgSyncInFlight.delete(targetFolder);
+  }
+}
+
+async function load(refresh = false, { allowBgSync = true } = {}) {
   const generation = authGeneration;
   const request = ++listRequest;
   const revision = cacheRevision;
@@ -1183,6 +1200,7 @@ async function load(refresh = false) {
   }
   try {
     const query = listQuery(targetFolder, filter, search);
+    if (refresh) query.set('refresh', '1');
     const result = await api(`list?${query}`, null, controller.signal);
     if (request !== listRequest || generation !== authGeneration) return;
     const canSave = useDeviceCache && revision === cacheRevision;
@@ -1190,6 +1208,12 @@ async function load(refresh = false) {
     if (canSave) rememberList(key, list);
     $('#list-status').textContent = '';
     renderList(list);
+    if (result.source === 'db' && allowBgSync && !refresh && useDeviceCache) {
+      const syncAge = result.syncedAt ? Date.now() - Date.parse(result.syncedAt) : Infinity;
+      if (!Number.isFinite(syncAge) || syncAge >= listMaxAge) {
+        syncFolderInBackground(targetFolder);
+      }
+    }
   } catch (error) {
     if ((!timedOut && error.name === 'AbortError') || request !== listRequest || generation !== authGeneration) return;
     const errText = timedOut ? 'Máy chủ thư phản hồi quá chậm.' : error.message;
@@ -1407,12 +1431,14 @@ async function openMessage(selectedUid) {
   try {
     const query = new URLSearchParams({ folder: selectedFolder, uid: selectedUid });
     if (uidValidity) query.set('uidValidity', uidValidity);
-    const message = await api(`message?${query}`, null, controller.signal);
+    const rawMessage = await api(`message?${query}`, null, controller.signal);
     if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) return;
     if (uidValidity && activeList?.uidValidity !== uidValidity) {
       $('#read .reader-state').textContent = 'Hộp thư đã thay đổi. Hãy chọn lại thư.';
       return;
     }
+    const { needsImapSeen, ...message } = rawMessage;
+    if (needsImapSeen) syncSeenInBackground(selectedFolder, selectedUid, uidValidity);
     if (cacheKey) rememberMessageBody(cacheKey, message);
     if (l2Key) idbPutBody({ key: l2Key, cacheId: currentCacheId, folder: selectedFolder, message });
     renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message);

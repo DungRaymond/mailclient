@@ -2,9 +2,9 @@
 
 ## 1. Tổng quan & Ngăn xếp
 - **Ứng dụng:** Webmail cá nhân 1 người dùng (**Gaia Mail**), triển khai trên **Vercel** (`gaiamail.vercel.app`) và chạy local qua `npm start` (`http://127.0.0.1:3000`).
-- **Backend:** Node.js + Express (`server.js`), IMAP qua `imapflow`, phân tích MIME qua `mailparser`, gửi SMTP (cổng `465` TLS) & dựng MIME thô qua `nodemailer`, làm sạch HTML qua `generated/sanitize-html.cjs` (build từ `scripts/build-sanitize-html.cjs` bằng `esbuild`).
+- **Backend:** Node.js + Express (`server.js`), lớp mirror/cache Neon Postgres (`db.js`, `@neondatabase/serverless`), IMAP qua `imapflow`, phân tích MIME qua `mailparser`, gửi SMTP (cổng `465` TLS) & dựng MIME thô qua `nodemailer`, làm sạch HTML qua `generated/sanitize-html.cjs` (build từ `scripts/build-sanitize-html.cjs` bằng `esbuild`).
 - **Frontend:** 1 file HTML/CSS/JS thuần (`index.html`), không framework, không bundler phía client.
-- **Biến môi trường:** `EMAIL_ID`, `PRIVATE_EMAIL_PW`, `EMAIL_LOGIN_PIN` (8–16 chữ số), `MAIL_HOST` (mặc định `mail.gaiacosmetics.vn`), `NODE_ENV` / `VERCEL` / `VERCEL_ENV`.
+- **Biến môi trường:** `EMAIL_ID`, `PRIVATE_EMAIL_PW`, `EMAIL_LOGIN_PIN` (8–16 chữ số), `MAIL_HOST` (mặc định `mail.gaiacosmetics.vn`), `DATABASE_URL` / `POSTGRES_URL` (tùy chọn, dùng cho Neon Postgres; nếu thiếu sẽ tự fallback chạy trực tiếp qua IMAP), `NODE_ENV` / `VERCEL` / `VERCEL_ENV`.
 
 ---
 
@@ -53,6 +53,12 @@
   - Chỉ dùng `forgetEntry(key)` khi gặp lỗi mất đồng bộ `409` (`UIDVALIDITY` đổi) hoặc `404`.
   - `keepCachedOlder` giữ lại các trang thư cũ đã phân trang ngay cả khi `total` tăng lên do có thư mới ở đầu danh sách (`delta >= 0`).
   - Tìm kiếm & lọc (`/api/list`): hỗ trợ `account` (IMAP `OR FROM <account> TO <account>`), `subject` (`SUBJECT`), và lọc ngày (`dateFrom`/`dateTo`); khi đang lọc hoặc tìm kiếm, **không** ghi đè cache danh sách thư mục vào `localStorage`.
+- **Lớp mirror & delta-sync trên Neon Postgres (`db.js`):**
+  - Khi có `DATABASE_URL` / `POSTGRES_URL`, `db.js` tự khởi tạo 2 bảng `mail_folders` và `mail_messages` (idempotent qua `ensureSchema()`) và dùng `sql.query(text, params)` với `@neondatabase/serverless`.
+  - Mọi truy vấn `/api/folders`, `/api/list`, `/api/message`, `/api/prefetch` đọc từ Neon trước; nếu DB lỗi hoặc chưa cấu hình biến môi trường, `safeDb()` ghi log an toàn và tự fallback sang IMAP trực tiếp.
+  - `upsertEnvelopes` tuyệt đối **không** ghi đè `body_cached`, `html`, `text_body`, `attachments` đã cache; `saveMessageBody` giới hạn kích thước nội dung lưu DB ở `MAX_DB_BODY_BYTES` (`1_000_000`).
+  - Luôn nhả `getMailboxLock` IMAP trước khi ghi vào Neon. Khi `syncFolderFromImap` chạy delta-sync (`uid > maxUid`), luôn lọc lại `uid > maxUid` sau `c.search` (do đặc thù RFC 3501) và đối chiếu cửa sổ `SYNC_RECENT_WINDOW` (`60` thư gần nhất) để dọn thư đã xóa và đồng bộ cờ `\Seen`.
+  - `POST /api/sync` đồng bộ tăng dần ở nền khi client nhận `source: 'db'` có `syncedAt` cũ hơn `listMaxAge` (`60s`); bấm Làm mới (`refresh=1`) ép đồng bộ trực tiếp từ IMAP.
 - **Cache nội dung thư 2 tầng (L1 RAM + L2 IndexedDB) & Tải trước (`prefetch`):**
   - **L1:** `messageBodyCache` (LRU tối đa `30` thư trong RAM, key `${folder}\0${uidValidity}\0${uid}`).
   - **L2:** IndexedDB `gaia-mail-bodies-v1` (tối đa `100` thư/tài khoản, TTL `deviceMaxAge = 7 ngày`), tách biệt hoàn toàn với `localStorage` để không tranh dung lượng của `pendingSent`.
@@ -73,7 +79,7 @@
 ---
 
 ## 3. Checklist kiểm tra trước khi commit / deploy
-1. Chạy `node --check server.js` và kiểm tra cú pháp `<script>` trong `index.html`.
+1. Chạy `node --check db.js`, `node --check server.js` và kiểm tra cú pháp `<script>` trong `index.html`.
 2. Chạy `npm run build` để đảm bảo `generated/sanitize-html.cjs` build sạch.
 3. Kiểm tra không còn file tạm/test thừa trong thư mục gốc repo (`git status`).
 4. Đảm bảo không làm lộ thông tin nhạy cảm trong log server hay thông báo lỗi client.
