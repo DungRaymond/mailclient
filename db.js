@@ -511,6 +511,12 @@ async function resetUncachedBodyAttempts(accountId, folder, uidValidity) {
        AND body_cached = FALSE AND body_attempted = TRUE`,
     [accountId, folder, uidValidity],
   );
+  await sql.query(
+    `UPDATE mail_messages SET body_cached = FALSE, body_attempted = FALSE, updated_at = NOW()
+     WHERE account_id = $1 AND folder = $2 AND uid_validity = $3
+       AND body_cached = TRUE AND html LIKE '%class="img-placeholder"%' AND html NOT LIKE '%data-img-ref=%'`,
+    [accountId, folder, uidValidity],
+  );
 }
 
 module.exports = {

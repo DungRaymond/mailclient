@@ -228,6 +228,7 @@ const listTimeout = 25_000;
 const messageTimeout = 30_000;
 const messageCacheLimit = 30;
 const messageBodyCache = new Map();
+const messageImgTokens = new Map();
 const idbName = 'gaia-mail-bodies-v1';
 const idbStore = 'messages';
 const idbBodyLimit = 100;
@@ -1093,6 +1094,7 @@ function expireLogin(message = '') {
   deviceStorageKey = '';
   deviceEntries.clear();
   messageBodyCache.clear();
+  messageImgTokens.clear();
   resetReader();
   $('#cf').reset();
   composeFiles = [];
@@ -1540,7 +1542,84 @@ function buildAttachmentBar(selectedFolder, selectedUid, uidValidity, dbId, atta
   return details;
 }
 
-function renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message, dbId = null) {
+function extractImgRefs(html) {
+  if (typeof html !== 'string' || !html.includes('data-img-ref=')) return [];
+  const refs = [];
+  const seen = new Set();
+  const re = /data-img-ref="((?:part:[1-9]\d*(?:\.[1-9]\d*)*|inline:[0-9]{1,3}))"/g;
+  let match;
+  while ((match = re.exec(html)) !== null) {
+    if (!seen.has(match[1])) {
+      seen.add(match[1]);
+      refs.push(match[1]);
+      if (refs.length >= 50) break;
+    }
+  }
+  return refs;
+}
+
+function hydrateHtmlImages(html, tokens) {
+  if (typeof html !== 'string' || !tokens) return html;
+  const origin = typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+    ? window.location.origin : '';
+  return html.replace(/data-img-ref="((?:part:[1-9]\d*(?:\.[1-9]\d*)*|inline:[0-9]{1,3}))"/g, (full, ref) => {
+    const token = tokens[ref];
+    if (!token) return full;
+    return `src="${esc(origin)}/api/img?t=${encodeURIComponent(token)}" loading="lazy" decoding="async"`;
+  });
+}
+
+function buildMessageIframeDoc(message, tokens) {
+  const rawBody = message.html
+    ? (tokens ? hydrateHtmlImages(message.html, tokens) : message.html)
+    : `<pre style="white-space:pre-wrap;font-family:inherit">${esc(message.text || '')}</pre>`;
+  const imageHint = /<img\b[^>]*\bsrc="https:/i.test(message.html || '')
+    ? '<p class="meta">Nếu ảnh bên ngoài không hiện, nguồn ảnh có thể yêu cầu đăng nhập hoặc không cho phép nhúng.</p>' : '';
+  const isLocalHttp = typeof window !== 'undefined' && window.location?.protocol === 'http:';
+  const imgSrcCsp = isLocalHttp ? 'https: http: data:' : 'https: data:';
+  return `<!doctype html><html lang="vi"><head><meta charset="utf-8">
+      <meta name="referrer" content="no-referrer">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${imgSrcCsp}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+      <style>
+        :root{--paper:#FDFBF7;--paper-alt:#F5F5F5;--ink:#1A1A1A;--ink-soft:#4A4A4A;--highlight:#E8E4DC}
+        *,*::before,*::after{box-sizing:border-box;transition:none;animation:none}
+        body{margin:0;background-color:var(--paper);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.4' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.025'/%3E%3C/svg%3E");color:var(--ink);font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:1.125rem;line-height:1.65;overflow-wrap:anywhere}
+        article{max-width:42rem;margin:0 auto;padding:2rem 1.75rem 3rem}
+        header{padding-bottom:1rem;border-bottom:2px solid var(--ink);margin-bottom:1.5rem}
+        h1,h2{font-weight:700;line-height:1.2;margin:0 0 .75rem}
+        h1{font-size:clamp(22px,4vw,30px)}
+        .byline,.meta{color:var(--ink-soft);font-size:.92rem;line-height:1.6;overflow-wrap:anywhere}
+        .meta b{color:var(--ink)}
+        .message-body{overflow-wrap:anywhere;word-break:break-word}
+        .message-body img{max-width:100%;height:auto;background:var(--paper-alt);border:1px solid #CFCBC2}
+        .message-body img[width="1"],.message-body img[height="1"]{border:0;background:transparent}
+        .message-body img.mail-img{min-width:120px;min-height:48px;border:1px dashed var(--ink-soft)}
+        .img-placeholder{display:inline-flex;align-items:center;justify-content:center;min-width:120px;min-height:44px;padding:6px 12px;margin:4px 2px;border:1px dashed var(--ink-soft);border-radius:2px;background:var(--paper-alt);color:var(--ink-soft);font-size:.85rem;line-height:1.3;vertical-align:middle}
+        blockquote{margin:1.5rem 0;padding-left:1.25rem;border-left:4px solid var(--ink);font-style:italic}
+        mark{background:var(--highlight);color:var(--ink)}
+        a{color:var(--ink);text-decoration:underline}
+        @media(max-width:600px){article{padding:1.1rem 1rem 2rem}body{font-size:1rem}}
+      </style>
+      </head><body><article><header><h1>${esc(message.subject || '(Không có tiêu đề)')}</h1>
+      <div class="meta"><div><b>Từ:</b> ${esc(message.from)}</div><div><b>Đến:</b> ${esc(message.to)}</div><div>${esc(fmt(message.date))}</div></div>
+      ${imageHint}</header><main class="message-body">${rawBody}</main></article></body></html>`;
+}
+
+async function refreshMessageImageTokens({ selectedFolder, selectedUid, uidValidity, dbId, message, refs, cacheKey, iframe, request, generation }) {
+  try {
+    const payload = Number.isSafeInteger(dbId) && dbId > 0
+      ? { id: dbId, refs }
+      : { folder: selectedFolder, uid: selectedUid, uidValidity, refs };
+    const res = await api('img-tokens', payload);
+    if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) return;
+    if (res?.tokens && Object.keys(res.tokens).length) {
+      if (cacheKey) messageImgTokens.set(cacheKey, { tokens: res.tokens, expiresAt: res.expiresAt });
+      iframe.srcdoc = buildMessageIframeDoc(message, res.tokens);
+    }
+  } catch { /* best-effort background image token refresh */ }
+}
+
+function renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message, dbId = null, tokensEntry = null) {
   cur = { ...message, id: dbId, uid: selectedUid, folder: selectedFolder, uidValidity };
   const markSeen = row => row.uid === selectedUid ? { ...row, seen: true } : row;
   if (activeList) activeList.items = activeList.items.map(markSeen);
@@ -1556,38 +1635,30 @@ function renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message, 
   selectedRow?.classList.add('on');
   $('#read').querySelector('.reader-state')?.remove();
   $('#read').querySelector('.attachments-bar')?.remove();
-  const body = message.html || `<pre style="white-space:pre-wrap;font-family:inherit">${esc(message.text || '')}</pre>`;
-  const imageHint = /<img\b[^>]*\bsrc="https:/i.test(message.html || '')
-    ? '<p class="meta">Nếu ảnh bên ngoài không hiện, nguồn ảnh có thể yêu cầu đăng nhập hoặc không cho phép nhúng.</p>' : '';
   const attachments = Array.isArray(message.attachments) ? message.attachments : [];
   if (attachments.length) {
     $('#read').append(buildAttachmentBar(selectedFolder, selectedUid, uidValidity, dbId, attachments));
   }
   $('#read').insertAdjacentHTML('beforeend', '<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>');
-  $('#read iframe').srcdoc = `<!doctype html><html lang="vi"><head><meta charset="utf-8">
-      <meta name="referrer" content="no-referrer">
-      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-      <style>
-        :root{--paper:#FDFBF7;--paper-alt:#F5F5F5;--ink:#1A1A1A;--ink-soft:#4A4A4A;--highlight:#E8E4DC}
-        *,*::before,*::after{box-sizing:border-box;transition:none;animation:none}
-        body{margin:0;background-color:var(--paper);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.4' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.025'/%3E%3C/svg%3E");color:var(--ink);font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:1.125rem;line-height:1.65;overflow-wrap:anywhere}
-        article{max-width:42rem;margin:0 auto;padding:2rem 1.75rem 3rem}
-        header{padding-bottom:1rem;border-bottom:2px solid var(--ink);margin-bottom:1.5rem}
-        h1,h2{font-weight:700;line-height:1.2;margin:0 0 .75rem}
-        h1{font-size:clamp(22px,4vw,30px)}
-        .byline,.meta{color:var(--ink-soft);font-size:.92rem;line-height:1.6;overflow-wrap:anywhere}
-        .meta b{color:var(--ink)}
-        .message-body{overflow-wrap:anywhere;word-break:break-word}
-        .message-body img{max-width:100%;height:auto;min-width:40px;min-height:32px;border:1px dashed var(--ink-soft);background:var(--paper-alt)}
-        .img-placeholder{display:inline-flex;align-items:center;justify-content:center;min-width:120px;min-height:44px;padding:6px 12px;margin:4px 2px;border:1px dashed var(--ink-soft);border-radius:2px;background:var(--paper-alt);color:var(--ink-soft);font-size:.85rem;line-height:1.3;vertical-align:middle}
-        blockquote{margin:1.5rem 0;padding-left:1.25rem;border-left:4px solid var(--ink);font-style:italic}
-        mark{background:var(--highlight);color:var(--ink)}
-        a{color:var(--ink);text-decoration:underline}
-        @media(max-width:600px){article{padding:1.1rem 1rem 2rem}body{font-size:1rem}}
-      </style>
-      </head><body><article><header><h1>${esc(message.subject || '(Không có tiêu đề)')}</h1>
-      <div class="meta"><div><b>Từ:</b> ${esc(message.from)}</div><div><b>Đến:</b> ${esc(message.to)}</div><div>${esc(fmt(message.date))}</div></div>
-      ${imageHint}</header><main class="message-body">${body}</main></article></body></html>`;
+  const iframe = $('#read iframe');
+  const refs = extractImgRefs(message.html);
+  const hasValidTokens = Boolean(tokensEntry?.tokens && tokensEntry.expiresAt > Date.now() + 10_000);
+  iframe.srcdoc = buildMessageIframeDoc(message, hasValidTokens ? tokensEntry.tokens : null);
+  if (refs.length && !hasValidTokens) {
+    const cacheKey = uidValidity ? messageBodyCacheKey(selectedFolder, uidValidity, selectedUid) : '';
+    refreshMessageImageTokens({
+      selectedFolder,
+      selectedUid,
+      uidValidity,
+      dbId,
+      message,
+      refs,
+      cacheKey,
+      iframe,
+      request: messageRequest,
+      generation: authGeneration,
+    });
+  }
   $('#rp').disabled = false;
   $('#dl').disabled = Boolean(deletingMessage);
 }
@@ -1637,7 +1708,7 @@ async function openMessage(selectedUid) {
     clearTimeout(timeout);
     rememberMessageBody(cacheKey, cachedMessage);
     const tRender = nowMs();
-    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, cachedMessage, dbId);
+    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, cachedMessage, dbId, cacheKey ? messageImgTokens.get(cacheKey) : null);
     const renderMs = Math.round(nowMs() - tRender);
     recordPerfLog({
       kind: 'message',
@@ -1664,7 +1735,7 @@ async function openMessage(selectedUid) {
       clearTimeout(timeout);
       rememberMessageBody(cacheKey, l2Message);
       const tRender = nowMs();
-      renderOpenedMessage(selectedFolder, selectedUid, uidValidity, l2Message, dbId);
+      renderOpenedMessage(selectedFolder, selectedUid, uidValidity, l2Message, dbId, cacheKey ? messageImgTokens.get(cacheKey) : null);
       const renderMs = Math.round(nowMs() - tRender);
       recordPerfLog({
         kind: 'message',
@@ -1698,13 +1769,16 @@ async function openMessage(selectedUid) {
       $('#read .reader-state').textContent = 'Hộp thư đã thay đổi. Hãy chọn lại thư.';
       return;
     }
-    const { needsImapSeen, _timing, ...message } = rawMessage;
+    const { needsImapSeen, _timing, imgTokens, imgTokensExp, ...message } = rawMessage;
     const externalImages = (message.html?.match(/<img\b[^>]*\bsrc="https:/gi) || []).length;
+    if (cacheKey && imgTokens && imgTokensExp) {
+      messageImgTokens.set(cacheKey, { tokens: imgTokens, expiresAt: imgTokensExp });
+    }
     if (needsImapSeen) syncSeenInBackground(selectedFolder, selectedUid, uidValidity);
     if (cacheKey) rememberMessageBody(cacheKey, message);
     if (l2Key) idbPutBody({ key: l2Key, cacheId: currentCacheId, folder: selectedFolder, message });
     const tRender = nowMs();
-    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message, dbId);
+    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message, dbId, cacheKey ? messageImgTokens.get(cacheKey) : null);
     const renderMs = Math.round(nowMs() - tRender);
     recordPerfLog({
       kind: 'message',
@@ -1955,6 +2029,7 @@ $('#clear-device-cache').onclick = () => {
   cacheRevision++;
   deviceEntries.clear();
   messageBodyCache.clear();
+  messageImgTokens.clear();
   idbClearCache(currentCacheId);
   try { if (deviceStorageKey) localStorage.removeItem(deviceStorageKey); }
   catch { /* storage is unavailable */ }

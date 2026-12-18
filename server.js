@@ -28,6 +28,27 @@ const sentCopyKey = creds ? crypto.scryptSync(
   JSON.stringify(['gaia-mail/sent-copy/v1', process.env.VERCEL_ENV || process.env.NODE_ENV || 'development', HOST, creds.user]),
   32,
 ) : null;
+const imgTokenKey = sessionKey ? crypto.createHmac('sha256', sessionKey).update('gaia-mail/img-token/v1').digest() : null;
+const IMG_TOKEN_TTL = 15 * 60 * 1000;
+const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
+const INLINE_IMAGE_CACHE_TTL = 2 * 60 * 1000;
+const INLINE_IMAGE_CACHE_LIMIT = 5;
+const SAFE_IMAGE_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/bmp',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+]);
+const INLINE_DATA_IMAGE_RE = /^data:(image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon));base64,([a-z0-9+/=\s]+)$/i;
+const VALID_IMG_REF_RE = /^(?:part:[1-9]\d*(?:\.[1-9]\d*)*|inline:[0-9]{1,3})$/;
+const HTML_IMG_REF_RE = /data-img-ref="((?:part:[1-9]\d*(?:\.[1-9]\d*)*|inline:[0-9]{1,3}))"/g;
+const inlineImagesCache = new Map();
+const inlineImagesInFlight = new Map();
 const LOGIN_WINDOW = 15 * 60 * 1000;
 const LOGIN_LIMIT = 5;
 let imap = null;
@@ -94,6 +115,225 @@ function matchesOrigin(origin, host, protocol) {
 }
 
 const app = express();
+
+function signImgToken({ folder, uidValidity, uid, ref, expiresAt }) {
+  if (!imgTokenKey || !cacheId || !folder || !uid || !ref) return null;
+  const payload = Buffer.from(JSON.stringify({
+    c: cacheId,
+    f: folder,
+    v: uidValidity || '',
+    u: uid,
+    r: ref,
+    e: expiresAt,
+  })).toString('base64url');
+  const sig = crypto.createHmac('sha256', imgTokenKey).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyImgToken(token) {
+  if (!imgTokenKey || typeof token !== 'string') return null;
+  const dot = token.indexOf('.');
+  if (dot <= 0 || dot >= token.length - 1) return null;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  if (!/^[A-Za-z0-9_-]+$/.test(payload) || !/^[A-Za-z0-9_-]{43}$/.test(sig)) return null;
+  const expected = crypto.createHmac('sha256', imgTokenKey).update(payload).digest('base64url');
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString());
+    if (!data || data.c !== cacheId || !Number.isFinite(data.e) || data.e <= Date.now()) return null;
+    const uid = parseUid(data.u);
+    if (typeof data.f !== 'string' || !data.f || !uid || typeof data.r !== 'string' || !VALID_IMG_REF_RE.test(data.r)) {
+      return null;
+    }
+    return {
+      folder: folderKey(data.f),
+      uidValidity: typeof data.v === 'string' ? data.v : '',
+      uid,
+      ref: data.r,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractImgRefs(html) {
+  if (typeof html !== 'string' || !html.includes('data-img-ref=')) return [];
+  const refs = [];
+  const seen = new Set();
+  HTML_IMG_REF_RE.lastIndex = 0;
+  let match;
+  while ((match = HTML_IMG_REF_RE.exec(html)) !== null) {
+    const ref = match[1];
+    if (!seen.has(ref)) {
+      seen.add(ref);
+      refs.push(ref);
+      if (refs.length >= 50) break;
+    }
+  }
+  return refs;
+}
+
+function buildImgTokensForMessage(html, { folder, uidValidity, uid }) {
+  const refs = extractImgRefs(html);
+  if (!refs.length || !imgTokenKey) return null;
+  const expiresAt = Date.now() + IMG_TOKEN_TTL;
+  const imgTokens = {};
+  for (const ref of refs) {
+    const tok = signImgToken({ folder, uidValidity, uid, ref, expiresAt });
+    if (tok) imgTokens[ref] = tok;
+  }
+  return Object.keys(imgTokens).length ? { imgTokens, imgTokensExp: expiresAt } : null;
+}
+
+function rememberInlineImages(key, map) {
+  if (!key || !map || !map.size) return;
+  inlineImagesCache.delete(key);
+  inlineImagesCache.set(key, { map, expiresAt: Date.now() + INLINE_IMAGE_CACHE_TTL });
+  while (inlineImagesCache.size > INLINE_IMAGE_CACHE_LIMIT) {
+    inlineImagesCache.delete(inlineImagesCache.keys().next().value);
+  }
+}
+
+function getCachedInlineImages(key) {
+  if (!key) return null;
+  const entry = inlineImagesCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    inlineImagesCache.delete(key);
+    return null;
+  }
+  return entry.map;
+}
+
+async function loadInlineImagesForMessage({ folder, uidValidity, uid }) {
+  const key = `${folder}\0${uidValidity || ''}\0${uid}`;
+  const cached = getCachedInlineImages(key);
+  if (cached) return cached;
+  if (inlineImagesInFlight.has(key)) return inlineImagesInFlight.get(key);
+
+  const promise = (async () => {
+    const content = await withImap(async c => {
+      const lock = await c.getMailboxLock(folder, { acquireTimeout: 15_000 });
+      try {
+        checkUidValidity(c.mailbox, uidValidity || undefined);
+        const msg = await c.fetchOne(uid, {
+          source: { start: 0, maxLength: messagePreviewBytes },
+          size: true,
+          envelope: true,
+          bodyStructure: true,
+        }, { uid: true });
+        if (!msg) return null;
+        return await readMessageContent(c, uid, msg);
+      } finally {
+        lock.release();
+      }
+    }, { retry: true });
+
+    const map = new Map();
+    if (content?.source) {
+      const p = await simpleParser(content.source);
+      if (p.html) {
+        const collector = { nextIndex: 0, map, totalBytes: 0 };
+        sanitizeHtml(p.html, buildMailHtmlOptions(content.cidMap, collector));
+      }
+    }
+    if (map.size) rememberInlineImages(key, map);
+    return map;
+  })().finally(() => {
+    inlineImagesInFlight.delete(key);
+  });
+
+  inlineImagesInFlight.set(key, promise);
+  return promise;
+}
+
+// Mounted before the Origin/CSRF middleware so opaque-origin sandboxed
+// <iframe srcdoc> documents can load CID/inline images with signed tokens.
+app.get('/api/img', async (req, res) => {
+  const verified = verifyImgToken(req.query.t);
+  if (!verified) return res.status(403).end();
+  const { folder, uidValidity, uid, ref } = verified;
+  try {
+    if (ref.startsWith('part:')) {
+      const targetPart = ref.slice(5);
+      await withImap(async c => {
+        const lock = await c.getMailboxLock(folder, { acquireTimeout: 15_000 });
+        try {
+          checkUidValidity(c.mailbox, uidValidity || undefined);
+          const msg = await c.fetchOne(uid, { bodyStructure: true }, { uid: true });
+          if (!msg?.bodyStructure) {
+            const err = new Error('Message not found');
+            err.code = 'IMAGE_NOT_FOUND';
+            throw err;
+          }
+          const inspected = inspectBodyStructure(msg.bodyStructure);
+          const entry = inspected?.allParts.get(targetPart);
+          if (!entry || !SAFE_IMAGE_TYPES.has(entry.type)) {
+            const err = new Error('Image not found');
+            err.code = 'IMAGE_NOT_FOUND';
+            throw err;
+          }
+          if (entry.size != null && entry.size > MAX_INLINE_IMAGE_BYTES) {
+            const err = new Error('Image too large');
+            err.code = 'IMAGE_TOO_LARGE';
+            throw err;
+          }
+          const dl = await c.download(uid, targetPart, {
+            uid: true,
+            chunkSize: 512 * 1024,
+            maxBytes: MAX_INLINE_IMAGE_BYTES,
+          });
+          if (!dl?.content) {
+            const err = new Error('Image not found');
+            err.code = 'IMAGE_NOT_FOUND';
+            throw err;
+          }
+          res.set('Content-Type', entry.type === 'image/jpg' ? 'image/jpeg' : entry.type);
+          res.set('Cache-Control', 'private, max-age=600');
+          res.set('X-Content-Type-Options', 'nosniff');
+          res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+          res.set('Referrer-Policy', 'no-referrer');
+          res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+          if (typeof res.on === 'function') {
+            res.on('close', () => {
+              if (!res.writableEnded && typeof dl.content.destroy === 'function') dl.content.destroy();
+            });
+          }
+          await pipeline(dl.content, res);
+        } finally {
+          lock.release();
+        }
+      }, { retry: true });
+      return;
+    }
+
+    const idx = Number(ref.slice(7));
+    const map = await loadInlineImagesForMessage({ folder, uidValidity, uid });
+    const img = map.get(idx);
+    if (!img) return res.status(404).end();
+    res.set('Content-Type', img.mime === 'image/jpg' ? 'image/jpeg' : img.mime);
+    res.set('Cache-Control', 'private, max-age=600');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.set('Referrer-Policy', 'no-referrer');
+    res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.send(img.buf);
+  } catch (error) {
+    if (res.headersSent) {
+      if (typeof res.end === 'function') res.end();
+      return;
+    }
+    if (error.code === 'IMAGE_NOT_FOUND' || error.code === 'MESSAGE_NOT_FOUND') {
+      return res.status(404).end();
+    }
+    if (error.code === 'IMAGE_TOO_LARGE') {
+      return res.status(413).end();
+    }
+    return res.status(502).end();
+  }
+});
+
 app.use('/api', (req, res, next) => {
   res.set('Cache-Control', 'no-store');
   res.vary('Origin');
@@ -469,43 +709,73 @@ function stripDataStyle(attribs) {
   return attribs;
 }
 
-const mailHtmlOptions = {
-  allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img', 'font'],
-  allowedAttributes: {
-    a: ['href', 'name', 'target', 'rel'],
-    img: ['src', 'alt', 'width', 'height', 'loading', 'decoding'],
-    span: ['class'],
-    '*': ['style'],
-  },
-  allowedClasses: {
-    span: ['img-placeholder'],
-  },
-  allowedSchemes: ['http', 'https', 'mailto'],
-  allowedSchemesByTag: { img: ['https'] },
-  transformTags: {
-    a: (tagName, attribs) => ({
-      tagName,
-      attribs: { ...stripDataStyle(attribs), target: '_blank', rel: 'noopener noreferrer' },
-    }),
-    img: (_tagName, attribs) => {
-      const cleaned = stripDataStyle({ ...attribs });
-      const source = cleaned.src?.trim();
-      if (source && /^(?:https?:)?\/\//i.test(source)) {
-        cleaned.src = /^\/\//.test(source) ? `https:${source}` : source.replace(/^http:/i, 'https:');
-        cleaned.loading = 'lazy';
-        cleaned.decoding = 'async';
-        return { tagName: 'img', attribs: cleaned };
-      }
-      const alt = typeof cleaned.alt === 'string' ? cleaned.alt.trim().slice(0, 120) : '';
-      return {
-        tagName: 'span',
-        attribs: { class: 'img-placeholder' },
-        text: alt ? `[Ảnh: ${alt}]` : '[Khung ảnh]',
-      };
+function buildMailHtmlOptions(cidMap = null, inlineCollector = null) {
+  return {
+    allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img', 'font'],
+    allowedAttributes: {
+      a: ['href', 'name', 'target', 'rel'],
+      img: ['src', 'alt', 'width', 'height', 'loading', 'decoding', 'class', 'data-img-ref'],
+      span: ['class'],
+      '*': ['style'],
     },
-    '*': (tagName, attribs) => ({ tagName, attribs: stripDataStyle(attribs) }),
-  },
-};
+    allowedClasses: {
+      span: ['img-placeholder'],
+      img: ['mail-img'],
+    },
+    allowedSchemes: ['http', 'https', 'mailto'],
+    allowedSchemesByTag: { img: ['https'] },
+    transformTags: {
+      a: (tagName, attribs) => ({
+        tagName,
+        attribs: { ...stripDataStyle(attribs), target: '_blank', rel: 'noopener noreferrer' },
+      }),
+      img: (_tagName, attribs) => {
+        const cleaned = stripDataStyle({ ...attribs });
+        const source = cleaned.src?.trim();
+        const alt = typeof cleaned.alt === 'string' ? cleaned.alt.trim().slice(0, 120) : '';
+        if (source && /^(?:https?:)?\/\//i.test(source)) {
+          cleaned.src = /^\/\//.test(source) ? `https:${source}` : source.replace(/^http:/i, 'https:');
+          cleaned.loading = 'lazy';
+          cleaned.decoding = 'async';
+          return { tagName: 'img', attribs: cleaned };
+        }
+        if (source && /^cid:/i.test(source) && cidMap) {
+          const cidEntry = cidMap.get(normalizeCid(source));
+          if (cidEntry?.part) {
+            delete cleaned.src;
+            cleaned['data-img-ref'] = `part:${cidEntry.part}`;
+            cleaned.class = 'mail-img';
+            if (!alt) cleaned.alt = 'Đang tải ảnh';
+            return { tagName: 'img', attribs: cleaned };
+          }
+        }
+        const dataMatch = source ? INLINE_DATA_IMAGE_RE.exec(source) : null;
+        if (dataMatch && inlineCollector) {
+          const idx = inlineCollector.nextIndex++;
+          const mime = dataMatch[1].toLowerCase();
+          const b64 = dataMatch[2].replace(/\s+/g, '');
+          const estBytes = Math.floor(b64.length * 3 / 4);
+          if (estBytes <= MAX_INLINE_IMAGE_BYTES && inlineCollector.totalBytes + estBytes <= 15 * 1024 * 1024) {
+            const buf = Buffer.from(b64, 'base64');
+            inlineCollector.totalBytes += buf.length;
+            inlineCollector.map.set(idx, { mime, buf });
+          }
+          delete cleaned.src;
+          cleaned['data-img-ref'] = `inline:${idx}`;
+          cleaned.class = 'mail-img';
+          if (!alt) cleaned.alt = 'Đang tải ảnh';
+          return { tagName: 'img', attribs: cleaned };
+        }
+        return {
+          tagName: 'span',
+          attribs: { class: 'img-placeholder' },
+          text: alt ? `[Ảnh: ${alt}]` : '[Khung ảnh]',
+        };
+      },
+      '*': (tagName, attribs) => ({ tagName, attribs: stripDataStyle(attribs) }),
+    },
+  };
+}
 
 function sentFolderFromList(folders) {
   const usable = folders.filter(f => {
@@ -1035,12 +1305,17 @@ function extractNodeFilename(node) {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
+function normalizeCid(raw) {
+  return String(raw || '').trim().replace(/^cid:/i, '').replace(/^<|>$/g, '').toLowerCase();
+}
+
 function inspectBodyStructure(structure) {
   if (!structure || typeof structure !== 'object') return null;
   let htmlPart = null;
   let textPart = null;
   const attachments = [];
   const allParts = new Map();
+  const cidMap = new Map();
 
   function walk(node, isRoot) {
     if (!node || typeof node !== 'object') return;
@@ -1072,6 +1347,15 @@ function inspectBodyStructure(structure) {
     const isSignature = type === 'application/pgp-signature' || type === 'application/pkcs7-signature';
     if (isSignature && disp !== 'attachment' && !filename) return;
 
+    if (node.id && part && SAFE_IMAGE_TYPES.has(type)) {
+      const cid = normalizeCid(node.id);
+      if (cid) {
+        const cidEntry = { part, filename: filename || 'image', type, size };
+        cidMap.set(cid, cidEntry);
+        allParts.set(part, cidEntry);
+      }
+    }
+
     const isSmallCidInline = Boolean(node.id) && disp !== 'attachment' && !filename && size != null && size < 15_000;
     if (isSmallCidInline) return;
 
@@ -1088,7 +1372,7 @@ function inspectBodyStructure(structure) {
   }
 
   walk(structure, true);
-  return { htmlPart, textPart, attachments, allParts };
+  return { htmlPart, textPart, attachments, allParts, cidMap };
 }
 
 function buildMimePartSource(mime, body) {
@@ -1098,10 +1382,12 @@ function buildMimePartSource(mime, body) {
 
 async function readMessageContent(client, uid, message, { allowFullFallback = true } = {}) {
   const inspected = inspectBodyStructure(message.bodyStructure);
+  const cidMap = inspected ? inspected.cidMap : null;
   if (message.source && (message.source.length === message.size || message.source.length < messagePreviewBytes)) {
     return {
       source: message.source,
       structuredAttachments: inspected ? inspected.attachments : null,
+      cidMap,
       fetchMode: 'preview',
       imapBodyMs: 0,
       rawBytes: message.source.length,
@@ -1160,6 +1446,7 @@ async function readMessageContent(client, uid, message, { allowFullFallback = tr
           plainSource,
           envelope: message.envelope,
           structuredAttachments: inspected.attachments,
+          cidMap,
           fetchMode: 'body_part',
           imapBodyMs,
           rawBytes: source.length,
@@ -1174,6 +1461,7 @@ async function readMessageContent(client, uid, message, { allowFullFallback = tr
   return {
     source: full?.source,
     structuredAttachments: inspected ? inspected.attachments : null,
+    cidMap,
     fetchMode: 'full_source',
     imapBodyMs: elapsedMs(tFull),
     rawBytes: full?.source?.length || 0,
@@ -1185,7 +1473,7 @@ function stripBase64FromText(text) {
   return String(text || '').replace(BASE64_DATA_URI_RE, '[Khung ảnh]');
 }
 
-async function parseSanitizedMessage(content) {
+async function parseSanitizedMessage(content, { cacheKey = null } = {}) {
   const envelope = content.envelope;
   if (content.emptyBody) {
     return {
@@ -1199,7 +1487,11 @@ async function parseSanitizedMessage(content) {
     };
   }
   const p = await simpleParser(content.source);
-  const html = p.html ? sanitizeHtml(p.html, mailHtmlOptions) : null;
+  const inlineCollector = { nextIndex: 0, map: new Map(), totalBytes: 0 };
+  const html = p.html ? sanitizeHtml(p.html, buildMailHtmlOptions(content.cidMap, inlineCollector)) : null;
+  if (cacheKey && inlineCollector.map.size > 0) {
+    rememberInlineImages(cacheKey, inlineCollector.map);
+  }
   let plainText = p.text || '';
   if (content.plainSource) {
     try {
@@ -1254,9 +1546,15 @@ app.get('/api/message', wrap(async req => {
       timing.dbHit = true;
       timing.htmlBytes = row.message.html?.length || 0;
       timing.textBytes = row.message.text?.length || 0;
+      const tokensMeta = buildImgTokensForMessage(row.message.html, {
+        folder: timing.folder,
+        uidValidity: row.uidValidity,
+        uid: row.uid,
+      });
       return {
         ...row.message,
         ...(row.seen ? {} : { needsImapSeen: true }),
+        ...(tokensMeta || {}),
         _timing: timing,
       };
     }
@@ -1287,9 +1585,15 @@ app.get('/api/message', wrap(async req => {
           timing.dbHit = true;
           timing.htmlBytes = cached.message.html?.length || 0;
           timing.textBytes = cached.message.text?.length || 0;
+          const tokensMeta = buildImgTokensForMessage(cached.message.html, {
+            folder: normalizedFolder,
+            uidValidity: effectiveValidity,
+            uid,
+          });
           return {
             ...cached.message,
             ...(cached.seen ? {} : { needsImapSeen: true }),
+            ...(tokensMeta || {}),
             _timing: timing,
           };
         }
@@ -1341,7 +1645,8 @@ app.get('/api/message', wrap(async req => {
   }, { retry: true, timing });
 
   const tParse = perfNow();
-  const parsed = await parseSanitizedMessage(content);
+  const inlineCacheKey = `${normalizedFolder}\0${resolvedUidValidity || ''}\0${uid}`;
+  const parsed = await parseSanitizedMessage(content, { cacheKey: inlineCacheKey });
   timing.parseMs = elapsedMs(tParse);
   timing.htmlBytes = parsed.html?.length || 0;
   timing.textBytes = parsed.text?.length || 0;
@@ -1350,7 +1655,50 @@ app.get('/api/message', wrap(async req => {
     await safeDb('saveMessageBody', () => db.saveMessageBody(cacheId, normalizedFolder, resolvedUidValidity, uid, parsed, { seen: true }));
     timing.dbSaveMs = elapsedMs(tSave);
   }
-  return { ...parsed, _timing: timing };
+  const tokensMeta = buildImgTokensForMessage(parsed.html, {
+    folder: normalizedFolder,
+    uidValidity: resolvedUidValidity || '',
+    uid,
+  });
+  return { ...parsed, ...(tokensMeta || {}), _timing: timing };
+}));
+
+app.post('/api/img-tokens', wrap(async req => {
+  const refs = Array.isArray(req.body?.refs)
+    ? req.body.refs.filter(r => typeof r === 'string' && VALID_IMG_REF_RE.test(r)).slice(0, 50)
+    : [];
+  if (!refs.length) return { tokens: {}, expiresAt: Date.now() + IMG_TOKEN_TTL };
+
+  const dbId = parseDbId(req.body?.id);
+  let normalizedFolder = '';
+  let uid = null;
+  let uidValidity = typeof req.body?.uidValidity === 'string' ? req.body.uidValidity : '';
+
+  if (dbId && useDb()) {
+    const row = await safeDb('getImgTokenMsgById', () => db.getMessageById(cacheId, dbId));
+    if (!row) {
+      const error = new Error('Message not found');
+      error.code = 'MESSAGE_NOT_FOUND';
+      throw error;
+    }
+    normalizedFolder = folderKey(row.folder);
+    uid = row.uid;
+    uidValidity = row.uidValidity || '';
+  } else {
+    const folder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : '';
+    uid = parseUid(req.body?.uid);
+    if (!folder) throw new Error('Thư mục không hợp lệ');
+    if (!uid) throw new Error('UID không hợp lệ');
+    normalizedFolder = folderKey(folder);
+  }
+
+  const expiresAt = Date.now() + IMG_TOKEN_TTL;
+  const tokens = {};
+  for (const ref of refs) {
+    const tok = signImgToken({ folder: normalizedFolder, uidValidity, uid, ref, expiresAt });
+    if (tok) tokens[ref] = tok;
+  }
+  return { tokens, expiresAt };
 }));
 
 function safeAttachmentFilename(raw) {
