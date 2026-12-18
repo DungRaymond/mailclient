@@ -61,8 +61,8 @@
 - **Timeout tương thích iOS Safari:**
   - Mọi `AbortController` có timeout (`load`, `loadOlder`, `openMessage`) phải gắn cờ `timedOut = true` trước khi `abort()`, tránh việc iOS Safari ném `AbortError` làm mất thông báo lỗi và kẹt UI ở trạng thái `"Đang tải..."`.
 - **Hiển thị & Giao diện E-Ink / Paper:**
-  - Giao diện sử dụng phong cách **E-Ink / Paper** đơn sắc độ tương phản cao (`--paper: #FDFBF7`, `--paper-alt: #F5F5F5`, `--ink: #1A1A1A`, `--ink-soft: #4A4A4A`, `--highlight: #FFFF00`), nền hạt giấy `opacity="0.025"`, font serif `Georgia, "Iowan Old Style", "Times New Roman", serif`, không animation/transition (`transition: none; animation: none`).
-  - Màu `#FFFF00` (`--highlight`) chỉ dùng làm nền/viền nhấn với chữ `#1A1A1A` (tương phản WCAG AA), không dùng làm màu chữ.
+  - Giao diện sử dụng phong cách **E-Ink / Paper** đơn sắc độ tương phản cao (`--paper: #FDFBF7`, `--paper-alt: #F5F5F5`, `--ink: #1A1A1A`, `--ink-soft: #4A4A4A`, `--highlight: #E8E4DC`), nền hạt giấy `opacity="0.025"`, font `"Helvetica Neue", Helvetica, Arial, sans-serif`, không animation/transition (`transition: none; animation: none`).
+  - Màu `--highlight` (`#E8E4DC`) chỉ dùng làm nền/viền nhấn dịu mắt với chữ `#1A1A1A` (tương phản WCAG AA), không dùng làm màu chữ.
   - Trong thư mục `Đã gửi` (`isSentFolder`), hiển thị `Đến: <người nhận>` thay vì tên người gửi.
   - Nội dung HTML được lọc qua `sanitize-html` ở server và render trong `<iframe sandbox="allow-popups allow-popups-to-escape-sandbox">` với CSP `default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`.
   - Luôn bọc dữ liệu động bằng `esc()` khi nội suy HTML; với `#notice`, dựng DOM bằng `document.createElement` + `textContent` (không dùng `innerHTML`).
