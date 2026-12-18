@@ -70,6 +70,14 @@ h1,h2{font-weight:700;line-height:1.2;margin:0}
 #dlg form{display:grid;gap:12px}
 .modal-title{font-size:23px;padding-bottom:8px;border-bottom:2px solid var(--ink)}
 .dialog-actions{display:flex;gap:8px;justify-content:flex-end}
+#perf-dlg{background:var(--paper);color:var(--ink);border:2px solid var(--ink);border-radius:2px;width:640px;max-width:94vw;max-height:85dvh;padding:20px}
+#perf-dlg::backdrop{background:rgba(26,26,26,.35)}
+.perf-wrap{display:flex;flex-direction:column;gap:10px;max-height:calc(85dvh - 44px)}
+.perf-list{flex:1;min-height:140px;max-height:52dvh;overflow:auto;border:1px solid var(--ink);background:var(--paper-alt);padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;display:grid;gap:8px}
+.perf-entry{padding:8px;background:var(--paper);border:1px solid var(--line);border-left:3px solid var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+.perf-entry.slow{border-left-width:5px;background:var(--highlight)}
+.perf-empty{color:var(--ink-soft);font-family:inherit;font-size:14px;margin:8px 0}
+.perf-status{font-size:13px;color:var(--ink-soft);min-height:18px;margin:0}
 .mobile-only{display:none}
 .file-picker{font-size:14px}
 .file-picker input{margin-top:6px;padding:8px}
@@ -137,7 +145,7 @@ h1,h2{font-weight:700;line-height:1.2;margin:0}
 <div class="err" id="le" role="alert" aria-live="polite"></div><button class="btn" id="login-btn" disabled>Đăng nhập</button></form></div>
  <main id="app">
  <div id="notice" role="status" aria-live="polite"></div>
- <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><div class="folder-list" id="fl"></div><button class="btn ghost" id="clear-device-cache" type="button">Xóa bộ nhớ đệm trên máy</button><button class="btn ghost" id="logout">Đăng xuất</button></nav>
+ <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><div class="folder-list" id="fl"></div><button class="btn ghost" id="clear-device-cache" type="button">Xóa bộ nhớ đệm trên máy</button><button class="btn ghost" id="open-perf-log" type="button">Nhật ký tải</button><button class="btn ghost" id="logout">Đăng xuất</button></nav>
  <section id="list" aria-label="Danh sách thư">
   <header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><div class="list-tools"><span class="count" id="list-count"></span><button class="btn ghost" id="refresh-list" type="button" aria-label="Làm mới" title="Làm mới">↻</button></div></header>
   <form class="mail-search" id="search-form" role="search">
@@ -164,6 +172,19 @@ h1,h2{font-weight:700;line-height:1.2;margin:0}
 <section id="read" aria-live="polite"><div class="read-top"><button class="btn ghost mobile-only" id="back">← Danh sách</button><div class="read-actions"><button class="btn" id="rp" disabled>Trả lời</button><button class="btn ghost" id="dl" disabled>Xóa</button></div></div><div class="read-empty"><h2>Chào mừng bạn</h2><p>Chọn một thư để đọc.</p></div></section>
 </main>
 <dialog id="dlg"><form id="cf"><h1 class="modal-title">Thư mới</h1><label>Đến<input id="to" type="email" placeholder="email@example.com" required></label><label>Tiêu đề<input id="su" placeholder="Tiêu đề"></label><label>Nội dung<textarea id="bo" rows="10" placeholder="Viết nội dung thư…"></textarea></label><label class="file-picker">Tệp đính kèm<input id="compose-files" type="file" multiple></label><ul id="compose-file-list" class="compose-file-list" aria-live="polite"></ul><div class="err" id="ce" role="alert"></div><div class="dialog-actions"><button type="button" class="btn ghost" id="cc">Hủy</button><button class="btn" id="send-btn">Gửi thư</button></div></form></dialog>
+<dialog id="perf-dlg" aria-labelledby="perf-dlg-title">
+  <div class="perf-wrap">
+    <h1 class="modal-title" id="perf-dlg-title">Nhật ký tải</h1>
+    <p class="meta" style="margin:0">Ghi lại thời gian tải thư &amp; danh sách (tối đa 40 mục gần nhất, chỉ lưu thời lượng &amp; nguồn tải — không chứa nội dung, tiêu đề hay địa chỉ thư).</p>
+    <div id="perf-log-list" class="perf-list" role="log" aria-live="off"></div>
+    <p id="perf-copy-status" class="perf-status" role="status" aria-live="polite"></p>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost" id="perf-clear">Xóa log</button>
+      <button type="button" class="btn ghost" id="perf-copy">Sao chép log</button>
+      <button type="button" class="btn" id="perf-close">Đóng</button>
+    </div>
+  </div>
+</dialog>
 <script>
 const $ = selector => document.querySelector(selector);
 const esc = value => String(value ?? '').replace(/[&<>"]/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[character]));
@@ -226,6 +247,90 @@ let pendingRetryTimer = null;
 let pendingFlushInFlight = false;
 let transientNotice = '';
 let transientNoticeTimer = null;
+const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+const perfLogLimit = 40;
+let perfLogs = [];
+
+function formatPerfLine(entry) {
+  const time = entry.at ? entry.at.slice(11, 19) : '';
+  const kindLabel = entry.kind === 'message' ? 'Mở thư' : entry.kind === 'list' ? 'Tải danh sách' : 'Đồng bộ nền';
+  const target = [
+    entry.folder || '',
+    entry.id ? `id=${entry.id}` : '',
+    entry.uid ? `uid=${entry.uid}` : '',
+  ].filter(Boolean).join(' ');
+  const head = `[${time}] ${kindLabel} (${target}) -> ${entry.source || '?'} | total=${entry.totalMs ?? 0}ms`;
+  const clientParts = [];
+  if (entry.via) clientParts.push(`via=${entry.via}`);
+  if (typeof entry.l2IdbMs === 'number') clientParts.push(`idb=${entry.l2IdbMs}ms`);
+  if (typeof entry.networkMs === 'number') clientParts.push(`net=${entry.networkMs}ms`);
+  if (typeof entry.renderMs === 'number') clientParts.push(`render=${entry.renderMs}ms`);
+  if (typeof entry.externalImages === 'number' && entry.externalImages > 0) clientParts.push(`extImg=${entry.externalImages}`);
+  if (typeof entry.itemsCount === 'number') clientParts.push(`items=${entry.itemsCount}`);
+  if (typeof entry.syncedBodies === 'number') clientParts.push(`syncedBodies=${entry.syncedBodies}`);
+  if (typeof entry.remainingBodies === 'number') clientParts.push(`remBodies=${entry.remainingBodies}`);
+  if (entry.error) clientParts.push(`err=${entry.error}`);
+  const s = entry.server;
+  const serverParts = [];
+  if (s && typeof s === 'object') {
+    if (typeof s.totalMs === 'number') serverParts.push(`srv=${s.totalMs}ms`);
+    if (s.coldStart) serverParts.push('cold=1');
+    if (typeof s.dbHit === 'boolean') serverParts.push(`dbHit=${s.dbHit ? 1 : 0}`);
+    const dbMs = s.dbLookupMs ?? s.dbQueryMs ?? s.dbMetaMs;
+    if (typeof dbMs === 'number') serverParts.push(`db=${dbMs}ms`);
+    if (typeof s.syncMs === 'number') serverParts.push(`sync=${s.syncMs}ms`);
+    if (typeof s.deltaMs === 'number') serverParts.push(`delta=${s.deltaMs}ms`);
+    if (typeof s.backfillMs === 'number') serverParts.push(`backfill=${s.backfillMs}ms`);
+    if (typeof s.bodiesMs === 'number') serverParts.push(`bodies=${s.bodiesMs}ms`);
+    if (typeof s.imapConnectMs === 'number') serverParts.push(`imapConn=${s.imapConnectMs}ms`);
+    if (s.imapPort) serverParts.push(`port=${s.imapPort}`);
+    if (typeof s.imapReused === 'boolean') serverParts.push(`reused=${s.imapReused ? 1 : 0}`);
+    if (s.imapRetried) serverParts.push('retried=1');
+    if (typeof s.imapLockMs === 'number') serverParts.push(`lock=${s.imapLockMs}ms`);
+    if (typeof s.imapPreviewMs === 'number') serverParts.push(`preview=${s.imapPreviewMs}ms`);
+    if (typeof s.imapBodyMs === 'number') serverParts.push(`body=${s.imapBodyMs}ms`);
+    if (s.fetchMode) serverParts.push(`mode=${s.fetchMode}`);
+    if (typeof s.rawBytes === 'number') serverParts.push(`bytes=${s.rawBytes}`);
+    if (typeof s.messageSize === 'number') serverParts.push(`size=${s.messageSize}`);
+    if (typeof s.imapSeenMs === 'number' && s.imapSeenMs > 0) serverParts.push(`seen=${s.imapSeenMs}ms`);
+    if (typeof s.imapListMs === 'number') serverParts.push(`imapList=${s.imapListMs}ms`);
+    if (typeof s.parseMs === 'number') serverParts.push(`parse=${s.parseMs}ms`);
+    if (typeof s.dbSaveMs === 'number') serverParts.push(`dbSave=${s.dbSaveMs}ms`);
+  }
+  const lines = [head];
+  if (clientParts.length) lines.push(`  client: ${clientParts.join(' ')}`);
+  if (serverParts.length) lines.push(`  server: ${serverParts.join(' ')}`);
+  return lines.join('\n');
+}
+
+function renderPerfLogs() {
+  const container = $('#perf-log-list');
+  if (!container) return;
+  container.replaceChildren();
+  if (!perfLogs.length) {
+    const empty = document.createElement('p');
+    empty.className = 'perf-empty';
+    empty.textContent = 'Chưa có nhật ký nào. Hãy mở một vài thư để ghi lại thời gian tải.';
+    container.append(empty);
+    return;
+  }
+  for (const entry of perfLogs) {
+    const row = document.createElement('div');
+    const isSlow = Boolean(entry.error) || (typeof entry.totalMs === 'number' && entry.totalMs >= 2000);
+    row.className = isSlow ? 'perf-entry slow' : 'perf-entry';
+    row.textContent = formatPerfLine(entry);
+    container.append(row);
+  }
+}
+
+function recordPerfLog(entry) {
+  const item = { at: new Date().toISOString(), ...entry };
+  perfLogs.unshift(item);
+  if (perfLogs.length > perfLogLimit) perfLogs.length = perfLogLimit;
+  try { console.info('[GaiaMail perf]', item); } catch { /* ignore */ }
+  const dlg = $('#perf-dlg');
+  if (dlg?.open) renderPerfLogs();
+}
 
 function restoreDeviceCache(cacheId) {
   if (typeof cacheId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(cacheId)) return;
@@ -479,6 +584,7 @@ async function runBackfill(targetFolder) {
   const controller = new AbortController();
   backfillAbort = controller;
   backfillActive = true;
+  const tStart = nowMs();
   let nextDelay = null;
   try {
     const res = await api('sync', {
@@ -489,6 +595,16 @@ async function runBackfill(targetFolder) {
     }, controller.signal);
     if (generation !== authGeneration || controller.signal.aborted) return;
     if (res?.synced) {
+      recordPerfLog({
+        kind: 'sync',
+        folder: targetFolder,
+        source: 'backfill',
+        totalMs: Math.round(nowMs() - tStart),
+        syncedBodies: res.syncedBodies ?? 0,
+        remainingBodies: res.remainingBodies ?? 0,
+        fullySynced: Boolean(res.fullySynced),
+        server: res._timing || null,
+      });
       const stillNeeds = !res.fullySynced || res.remainingBodies > 0;
       if (activeList && activeList.folder === targetFolder) {
         activeList.needsBackfill = stillNeeds;
@@ -501,6 +617,13 @@ async function runBackfill(targetFolder) {
     }
   } catch (error) {
     if (error?.name !== 'AbortError' && generation === authGeneration && folder === targetFolder) {
+      recordPerfLog({
+        kind: 'sync',
+        folder: targetFolder,
+        source: 'error',
+        totalMs: Math.round(nowMs() - tStart),
+        error: error.status ? `HTTP_${error.status}` : (error.name || 'ERR'),
+      });
       nextDelay = 15_000;
     }
   } finally {
@@ -933,6 +1056,8 @@ function expireLogin(message = '') {
   pendingSent = [];
   pendingFlushInFlight = false;
   if ($('#dlg').open) $('#dlg').close();
+  if ($('#perf-dlg').open) $('#perf-dlg').close();
+  perfLogs = [];
   deletingMessage = null;
   sendPending = false;
   setBusy($('#dl'), false);
@@ -1171,6 +1296,7 @@ async function load(refresh = false, { allowBgSync = true } = {}) {
   const search = searchFilter;
   const useDeviceCache = filter === noDateFilter && search === noSearchFilter;
   const key = listCacheKey(targetFolder);
+  const tStart = nowMs();
   listAbort?.abort();
   cancelBackfill();
   const controller = new AbortController();
@@ -1192,6 +1318,13 @@ async function load(refresh = false, { allowBgSync = true } = {}) {
     renderList(cached.value, cached.savedAt);
     if (Date.now() - cached.savedAt < listMaxAge) {
       clearTimeout(timeout);
+      recordPerfLog({
+        kind: 'list',
+        folder: targetFolder,
+        source: 'device_cache',
+        totalMs: Math.round(nowMs() - tStart),
+        itemsCount: cached.value.items.length,
+      });
       return;
     }
   }
@@ -1205,13 +1338,26 @@ async function load(refresh = false, { allowBgSync = true } = {}) {
   try {
     const query = listQuery(targetFolder, filter, search);
     if (refresh) query.set('refresh', '1');
-    const result = await api(`list?${query}`, null, controller.signal);
+    const tNet = nowMs();
+    const rawResult = await api(`list?${query}`, null, controller.signal);
+    const networkMs = Math.round(nowMs() - tNet);
     if (request !== listRequest || generation !== authGeneration) return;
+    const { _timing, ...result } = rawResult;
     const canSave = useDeviceCache && revision === cacheRevision;
     const list = canSave ? keepCachedOlder(result, cachedEntry(key)) : result;
     if (canSave) rememberList(key, list);
     $('#list-status').textContent = '';
     renderList(list);
+    recordPerfLog({
+      kind: 'list',
+      folder: targetFolder,
+      refresh,
+      source: _timing?.source || result.source || 'server',
+      totalMs: Math.round(nowMs() - tStart),
+      networkMs,
+      itemsCount: result.items?.length || 0,
+      server: _timing || null,
+    });
     if (result.source === 'db' && allowBgSync && !refresh && useDeviceCache) {
       if (activeList) activeList.needsBackfill = Boolean(!result.fullySynced || result.uncachedBodies > 0);
       const syncAge = result.syncedAt ? Date.now() - Date.parse(result.syncedAt) : Infinity;
@@ -1224,6 +1370,14 @@ async function load(refresh = false, { allowBgSync = true } = {}) {
     }
   } catch (error) {
     if ((!timedOut && error.name === 'AbortError') || request !== listRequest || generation !== authGeneration) return;
+    recordPerfLog({
+      kind: 'list',
+      folder: targetFolder,
+      refresh,
+      source: 'error',
+      totalMs: Math.round(nowMs() - tStart),
+      error: timedOut ? 'CLIENT_TIMEOUT' : (error.status ? `HTTP_${error.status}` : (error.name || 'ERR')),
+    });
     const errText = timedOut ? 'Máy chủ thư phản hồi quá chậm.' : error.message;
     if (activeList) {
       $('#list-status').textContent = `Không cập nhật được danh sách: ${errText}`;
@@ -1385,6 +1539,7 @@ async function openMessage(selectedUid) {
   const selectedFolder = folder;
   const uidValidity = activeList?.uidValidity;
   if (deletingMessage?.folder === selectedFolder && deletingMessage.uid === selectedUid) return;
+  const tStart = nowMs();
   cancelBackfill();
   const request = ++messageRequest;
   cur = null;
@@ -1401,6 +1556,7 @@ async function openMessage(selectedUid) {
   $('#app').classList.add('reading');
   clearReaderContent();
   const previewRow = activeList?.items?.find(item => item.uid === selectedUid);
+  const dbId = previewRow?.id ?? null;
   const needsServerSeen = Boolean(previewRow && !previewRow.seen);
   if (previewRow) {
     const party = isSentFolder(selectedFolder) && previewRow.to ? `Đến: ${previewRow.to}` : previewRow.from;
@@ -1418,12 +1574,26 @@ async function openMessage(selectedUid) {
   if (cachedMessage) {
     clearTimeout(timeout);
     rememberMessageBody(cacheKey, cachedMessage);
+    const tRender = nowMs();
     renderOpenedMessage(selectedFolder, selectedUid, uidValidity, cachedMessage);
+    const renderMs = Math.round(nowMs() - tRender);
+    recordPerfLog({
+      kind: 'message',
+      folder: selectedFolder,
+      uid: selectedUid,
+      id: dbId,
+      source: 'l1_ram',
+      totalMs: Math.round(nowMs() - tStart),
+      renderMs,
+    });
     if (needsServerSeen) syncSeenInBackground(selectedFolder, selectedUid, uidValidity);
     return;
   }
+  let l2IdbMs;
   if (l2Key) {
+    const tIdb = nowMs();
     const l2Message = await idbGetBody(l2Key);
+    l2IdbMs = Math.round(nowMs() - tIdb);
     if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) {
       clearTimeout(timeout);
       return;
@@ -1431,34 +1601,75 @@ async function openMessage(selectedUid) {
     if (l2Message) {
       clearTimeout(timeout);
       rememberMessageBody(cacheKey, l2Message);
+      const tRender = nowMs();
       renderOpenedMessage(selectedFolder, selectedUid, uidValidity, l2Message);
+      const renderMs = Math.round(nowMs() - tRender);
+      recordPerfLog({
+        kind: 'message',
+        folder: selectedFolder,
+        uid: selectedUid,
+        id: dbId,
+        source: 'l2_idb',
+        totalMs: Math.round(nowMs() - tStart),
+        l2IdbMs,
+        renderMs,
+      });
       if (needsServerSeen) syncSeenInBackground(selectedFolder, selectedUid, uidValidity);
       return;
     }
   }
   try {
-    const dbId = previewRow?.id;
+    const useId = Number.isSafeInteger(dbId) && dbId > 0;
     let messageUrl;
-    if (Number.isSafeInteger(dbId) && dbId > 0) {
+    if (useId) {
       messageUrl = `message?id=${encodeURIComponent(dbId)}`;
     } else {
       const query = new URLSearchParams({ folder: selectedFolder, uid: selectedUid });
       if (uidValidity) query.set('uidValidity', uidValidity);
       messageUrl = `message?${query}`;
     }
+    const tNet = nowMs();
     const rawMessage = await api(messageUrl, null, controller.signal);
+    const networkMs = Math.round(nowMs() - tNet);
     if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) return;
     if (uidValidity && activeList?.uidValidity !== uidValidity) {
       $('#read .reader-state').textContent = 'Hộp thư đã thay đổi. Hãy chọn lại thư.';
       return;
     }
-    const { needsImapSeen, ...message } = rawMessage;
+    const { needsImapSeen, _timing, ...message } = rawMessage;
+    const externalImages = (message.html?.match(/<img\b[^>]*\bsrc="https:/gi) || []).length;
     if (needsImapSeen) syncSeenInBackground(selectedFolder, selectedUid, uidValidity);
     if (cacheKey) rememberMessageBody(cacheKey, message);
     if (l2Key) idbPutBody({ key: l2Key, cacheId: currentCacheId, folder: selectedFolder, message });
+    const tRender = nowMs();
     renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message);
+    const renderMs = Math.round(nowMs() - tRender);
+    recordPerfLog({
+      kind: 'message',
+      folder: selectedFolder,
+      uid: selectedUid,
+      id: dbId,
+      via: useId ? 'id' : 'uid',
+      source: _timing?.source || 'server',
+      totalMs: Math.round(nowMs() - tStart),
+      l2IdbMs,
+      networkMs,
+      renderMs,
+      externalImages,
+      server: _timing || null,
+    });
   } catch (error) {
     if ((timedOut || error.name !== 'AbortError') && request === messageRequest && generation === authGeneration) {
+      recordPerfLog({
+        kind: 'message',
+        folder: selectedFolder,
+        uid: selectedUid,
+        id: dbId,
+        source: 'error',
+        totalMs: Math.round(nowMs() - tStart),
+        l2IdbMs,
+        error: timedOut ? 'CLIENT_TIMEOUT' : (error.status ? `HTTP_${error.status}` : (error.name || 'ERR')),
+      });
       if (error.status === 409 || error.status === 404) {
         forgetEntry(listCacheKey(selectedFolder));
         forgetFolderMessageBodies(selectedFolder);
@@ -1692,6 +1903,36 @@ $('#clear-device-cache').onclick = () => {
       : 'Đã xóa bộ nhớ đệm Gaia Mail trên trình duyệt này.',
     5_000,
   );
+};
+$('#open-perf-log').onclick = () => {
+  $('#app').classList.remove('folders-open');
+  $('#perf-copy-status').textContent = '';
+  renderPerfLogs();
+  $('#perf-dlg').showModal();
+  $('#perf-close').focus();
+};
+$('#perf-close').onclick = () => $('#perf-dlg').close();
+$('#perf-clear').onclick = () => {
+  perfLogs = [];
+  renderPerfLogs();
+  $('#perf-copy-status').textContent = 'Đã xóa nhật ký.';
+};
+$('#perf-copy').onclick = async () => {
+  if (!perfLogs.length) {
+    $('#perf-copy-status').textContent = 'Chưa có nhật ký để sao chép.';
+    return;
+  }
+  const text = perfLogs.map(formatPerfLine).join('\n\n');
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      $('#perf-copy-status').textContent = 'Đã sao chép vào bộ nhớ tạm.';
+    } else {
+      $('#perf-copy-status').textContent = 'Trình duyệt không hỗ trợ sao chép tự động.';
+    }
+  } catch {
+    $('#perf-copy-status').textContent = 'Không thể sao chép vào bộ nhớ tạm.';
+  }
 };
 $('#logout').onclick = async () => {
   const button = $('#logout');

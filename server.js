@@ -122,9 +122,58 @@ app.get('/', async (req, res, next) => {
   }
 });
 
+let coldStart = true;
+const perfNow = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+const elapsedMs = start => Math.max(0, Math.round(perfNow() - start));
+function formatServerTiming(t) {
+  if (!t || typeof t !== 'object') return '';
+  const entries = [];
+  const add = (name, val, desc) => {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      entries.push(desc ? `${name};dur=${val};desc="${desc}"` : `${name};dur=${val}`);
+    }
+  };
+  add('total', t.totalMs);
+  add('db', t.dbLookupMs ?? t.dbQueryMs ?? t.dbMetaMs);
+  add('sync', t.syncMs ?? t.deltaMs);
+  add('backfill', t.backfillMs);
+  add('bodies', t.bodiesMs);
+  add('imap_conn', t.imapConnectMs, t.imapPort ? `port-${t.imapPort}` : undefined);
+  add('imap_lock', t.imapLockMs);
+  add('imap_preview', t.imapPreviewMs);
+  add('imap_body', t.imapBodyMs, t.fetchMode || undefined);
+  add('imap_seen', t.imapSeenMs);
+  add('imap_list', t.imapListMs);
+  add('parse', t.parseMs);
+  add('db_save', t.dbSaveMs);
+  return entries.join(', ');
+}
+
 const wrap = fn => async (req, res) => {
-  try { res.json(await fn(req)); }
-  catch (error) {
+  const reqStart = perfNow();
+  const isCold = coldStart;
+  coldStart = false;
+  try {
+    const result = await fn(req);
+    if (result && typeof result === 'object' && !Array.isArray(result) && result._timing) {
+      result._timing.totalMs = elapsedMs(reqStart);
+      result._timing.coldStart = isCold;
+      if (typeof res.set === 'function') {
+        const st = formatServerTiming(result._timing);
+        if (st) res.set('Server-Timing', st);
+      }
+      console.log('[perf]', JSON.stringify({ path: req.path, ...result._timing }));
+    }
+    res.json(result);
+  } catch (error) {
+    if (req.path === '/api/message' || req.path === '/api/list' || req.path === '/api/sync') {
+      console.log('[perf]', JSON.stringify({
+        path: req.path,
+        error: error?.code || 'ERR',
+        totalMs: elapsedMs(reqStart),
+        coldStart: isCold,
+      }));
+    }
     if (error.code === 'MAILBOX_CHANGED') {
       return res.status(409).json({ error: 'Hộp thư đã thay đổi. Hãy làm mới danh sách.' });
     }
@@ -364,16 +413,28 @@ function connectForCurrentCredentials() {
 function isStaleImapError(client, error) {
   return !client?.usable || RETRYABLE_IMAP_ERRORS.has(error?.code);
 }
-async function withImap(fn, { retry = false } = {}) {
+async function withImap(fn, { retry = false, timing = null } = {}) {
+  const tConn = perfNow();
   const reused = Boolean(imap && imap.usable);
   const client = await connectForCurrentCredentials();
+  if (timing) {
+    timing.imapReused = reused;
+    timing.imapConnectMs = (timing.imapConnectMs || 0) + elapsedMs(tConn);
+    timing.imapPort = client?.port ?? preferredImapPort ?? null;
+  }
   imapActiveOps++;
   try {
     return await fn(client);
   } catch (error) {
     if (!retry || !reused || !isStaleImapError(client, error)) throw error;
     discardImap(client);
+    const tRetry = perfNow();
     const freshClient = await connectForCurrentCredentials();
+    if (timing) {
+      timing.imapRetried = true;
+      timing.imapConnectMs = (timing.imapConnectMs || 0) + elapsedMs(tRetry);
+      timing.imapPort = freshClient?.port ?? preferredImapPort ?? null;
+    }
     return await fn(freshClient);
   } finally {
     imapActiveOps = Math.max(0, imapActiveOps - 1);
@@ -850,20 +911,26 @@ app.get('/api/list', wrap(async req => {
   const normalizedFolder = folderKey(folder);
   const searchCriteria = buildSearchCriteria({ dateFrom, dateTo, account, subject });
   const hasFilter = Boolean(searchCriteria);
+  const timing = { folder: normalizedFolder, hasFilter, refresh, before: before ?? null };
 
   if (useDb()) {
+    const tMeta = perfNow();
     let meta = await safeDb('getFolderMeta', () => db.getFolderMeta(cacheId, normalizedFolder));
+    timing.dbMetaMs = elapsedMs(tMeta);
     if (req.query.uidValidity && meta?.uidValidity && req.query.uidValidity !== meta.uidValidity) {
       const err = new Error('Mailbox UIDVALIDITY changed');
       err.code = 'MAILBOX_CHANGED';
       throw err;
     }
     if (refresh || !meta?.syncedAt) {
+      const tSync = perfNow();
       await syncFolderFromImap(normalizedFolder);
       meta = await safeDb('getFolderMetaAfterSync', () => db.getFolderMeta(cacheId, normalizedFolder));
+      timing.syncMs = elapsedMs(tSync);
     }
 
     if (meta?.uidValidity && !(hasFilter && refresh && !meta.fullySynced)) {
+      const tQuery = perfNow();
       const dbResult = await safeDb('queryList', () => db.queryList(cacheId, normalizedFolder, {
         uidValidity: meta.uidValidity,
         pageSize: PAGE_SIZE,
@@ -873,14 +940,17 @@ app.get('/api/list', wrap(async req => {
         account,
         subject,
       }));
+      timing.dbQueryMs = elapsedMs(tQuery);
       if (dbResult) {
         if (!hasFilter && before !== null && !dbResult.hasMoreInDb && dbResult.items.length < PAGE_SIZE && !meta.fullySynced) {
+          const tImapList = perfNow();
           const imapPage = await withImap(client => readList(client, normalizedFolder, {
             page,
             before,
             expectedValidity: meta.uidValidity,
             searchCriteria: null,
-          }), { retry: true });
+          }), { retry: true, timing });
+          timing.imapListMs = elapsedMs(tImapList);
           await safeDb('backfillUpsert', () => db.upsertEnvelopes(cacheId, normalizedFolder, meta.uidValidity, imapPage.items));
           const oldest = imapPage.items.length ? imapPage.items[imapPage.items.length - 1].uid : meta.oldestSyncedUid;
           await safeDb('backfillMeta', () => db.updateFolderMeta(cacheId, normalizedFolder, {
@@ -890,7 +960,9 @@ app.get('/api/list', wrap(async req => {
             fullySynced: !imapPage.nextBefore,
             syncedAt: meta.syncedAt || new Date(),
           }));
-          return imapPage;
+          timing.source = 'imap';
+          timing.itemsCount = imapPage.items.length;
+          return { ...imapPage, _timing: timing };
         }
         const total = dbResult.total !== null ? dbResult.total : meta.total;
         const canFetchOlderFromImap = !hasFilter && !meta.fullySynced && dbResult.items.length > 0;
@@ -898,6 +970,8 @@ app.get('/api/list', wrap(async req => {
         const uncachedBodies = !hasFilter
           ? ((await safeDb('countUncachedBodies', () => db.countUncachedBodies(cacheId, normalizedFolder, meta.uidValidity))) ?? 0)
           : 0;
+        timing.source = 'db';
+        timing.itemsCount = dbResult.items.length;
         return {
           total,
           uidValidity: meta.uidValidity,
@@ -907,21 +981,26 @@ app.get('/api/list', wrap(async req => {
           syncedAt: meta.syncedAt,
           fullySynced: meta.fullySynced,
           uncachedBodies,
+          _timing: timing,
         };
       }
     }
   }
 
+  const tImapList = perfNow();
   const imapList = await withImap(client => readList(client, normalizedFolder, {
     page,
     before,
     expectedValidity: req.query.uidValidity,
     searchCriteria,
-  }), { retry: true });
+  }), { retry: true, timing });
+  timing.imapListMs = elapsedMs(tImapList);
   if (useDb() && imapList.uidValidity && imapList.items.length) {
     await safeDb('upsertFromImapList', () => db.upsertEnvelopes(cacheId, normalizedFolder, imapList.uidValidity, imapList.items));
   }
-  return imapList;
+  timing.source = 'imap';
+  timing.itemsCount = imapList.items.length;
+  return { ...imapList, _timing: timing };
 }));
 
 function detachableParts(structure) {
@@ -938,16 +1017,24 @@ function detachableParts(structure) {
 
 async function readMessageContent(client, uid, message, { allowFullFallback = true } = {}) {
   if (message.source && (message.source.length === message.size || message.source.length < messagePreviewBytes)) {
-    return { source: message.source };
+    return {
+      source: message.source,
+      fetchMode: 'preview',
+      imapBodyMs: 0,
+      rawBytes: message.source.length,
+      messageSize: message.size || message.source.length,
+    };
   }
 
   const parts = detachableParts(message.bodyStructure);
   if (parts && message.envelope) {
     const part = parts.display.part;
     const header = `${part}.mime`;
+    const tBody = perfNow();
     const result = await client.fetchOne(uid, {
       bodyParts: [header, { key: part, start: 0, maxLength: maxDisplayPartBytes + 1 }],
     }, { uid: true });
+    const imapBodyMs = elapsedMs(tBody);
     const mime = result?.bodyParts?.get(header);
     const body = result?.bodyParts?.get(part);
     if (mime?.length && body && body.length <= maxDisplayPartBytes) {
@@ -961,12 +1048,23 @@ async function readMessageContent(client, uid, message, { allowFullFallback = tr
         source,
         envelope: message.envelope,
         attachments: parts.files.map(file => file.dispositionParameters?.filename || file.parameters?.name || 'tệp'),
+        fetchMode: 'detachable',
+        imapBodyMs,
+        rawBytes: source.length,
+        messageSize: message.size || null,
       };
     }
   }
   if (!allowFullFallback) return null;
+  const tFull = perfNow();
   const full = await client.fetchOne(uid, { source: true }, { uid: true });
-  return { source: full?.source };
+  return {
+    source: full?.source,
+    fetchMode: 'full_source',
+    imapBodyMs: elapsedMs(tFull),
+    rawBytes: full?.source?.length || 0,
+    messageSize: message.size || null,
+  };
 }
 
 async function parseSanitizedMessage(content) {
@@ -990,9 +1088,12 @@ app.get('/api/message', wrap(async req => {
   let normalizedFolder = '';
   let uid = null;
   let expectedValidity = req.query.uidValidity;
+  const timing = { folder: null, id: dbId || null, uid: null, source: null, dbHit: false };
 
   if (dbId && useDb()) {
+    const tDb = perfNow();
     const row = await safeDb('getMessageById', () => db.getMessageById(cacheId, dbId));
+    timing.dbLookupMs = elapsedMs(tDb);
     if (!row) {
       const error = new Error('Message not found');
       error.code = 'MESSAGE_NOT_FOUND';
@@ -1002,9 +1103,16 @@ app.get('/api/message', wrap(async req => {
       if (!row.seen) {
         await safeDb('markSeenOnCacheHit', () => db.markSeen(cacheId, row.folder, row.uidValidity, row.uid));
       }
+      timing.folder = folderKey(row.folder);
+      timing.uid = row.uid;
+      timing.source = 'neon_id';
+      timing.dbHit = true;
+      timing.htmlBytes = row.message.html?.length || 0;
+      timing.textBytes = row.message.text?.length || 0;
       return {
         ...row.message,
         ...(row.seen ? {} : { needsImapSeen: true }),
+        _timing: timing,
       };
     }
     normalizedFolder = folderKey(row.folder);
@@ -1018,29 +1126,46 @@ app.get('/api/message', wrap(async req => {
     normalizedFolder = folderKey(folder);
 
     if (useDb()) {
+      const tDb = perfNow();
       const effectiveValidity = expectedValidity ||
         (await safeDb('getFolderMeta', () => db.getFolderMeta(cacheId, normalizedFolder)))?.uidValidity;
       if (effectiveValidity) {
         const cached = await safeDb('getMessageBody', () => db.getMessageBody(cacheId, normalizedFolder, effectiveValidity, uid));
+        timing.dbLookupMs = elapsedMs(tDb);
         if (cached) {
           if (!cached.seen) {
             await safeDb('markSeenOnCacheHit', () => db.markSeen(cacheId, normalizedFolder, effectiveValidity, uid));
           }
+          timing.folder = normalizedFolder;
+          timing.uid = uid;
+          timing.source = 'neon_uid';
+          timing.dbHit = true;
+          timing.htmlBytes = cached.message.html?.length || 0;
+          timing.textBytes = cached.message.text?.length || 0;
           return {
             ...cached.message,
             ...(cached.seen ? {} : { needsImapSeen: true }),
+            _timing: timing,
           };
         }
+      } else {
+        timing.dbLookupMs = elapsedMs(tDb);
       }
     }
   }
 
+  timing.folder = normalizedFolder;
+  timing.uid = uid;
+  timing.source = 'imap';
   let resolvedUidValidity = expectedValidity || null;
   const content = await withImap(async c => {
     let fetchedContent;
+    const tLock = perfNow();
     const lock = await c.getMailboxLock(normalizedFolder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+    timing.imapLockMs = elapsedMs(tLock);
     try {
       resolvedUidValidity = checkUidValidity(c.mailbox, expectedValidity);
+      const tPreview = perfNow();
       const msg = await c.fetchOne(uid, {
         source: { start: 0, maxLength: messagePreviewBytes },
         size: true,
@@ -1048,24 +1173,39 @@ app.get('/api/message', wrap(async req => {
         bodyStructure: true,
         flags: true,
       }, { uid: true });
+      timing.imapPreviewMs = elapsedMs(tPreview);
       if (msg) fetchedContent = await readMessageContent(c, uid, msg);
       if (!fetchedContent?.source) {
         const error = new Error('Message not found');
         error.code = 'MESSAGE_NOT_FOUND';
         throw error;
       }
+      timing.fetchMode = fetchedContent.fetchMode;
+      timing.imapBodyMs = fetchedContent.imapBodyMs;
+      timing.rawBytes = fetchedContent.rawBytes;
+      timing.messageSize = fetchedContent.messageSize;
       if (!msg.flags?.has('\\Seen')) {
+        const tSeen = perfNow();
         await c.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+        timing.imapSeenMs = elapsedMs(tSeen);
+      } else {
+        timing.imapSeenMs = 0;
       }
     } finally { lock.release(); }
     return fetchedContent;
-  }, { retry: true });
+  }, { retry: true, timing });
 
+  const tParse = perfNow();
   const parsed = await parseSanitizedMessage(content);
+  timing.parseMs = elapsedMs(tParse);
+  timing.htmlBytes = parsed.html?.length || 0;
+  timing.textBytes = parsed.text?.length || 0;
   if (useDb() && resolvedUidValidity) {
+    const tSave = perfNow();
     await safeDb('saveMessageBody', () => db.saveMessageBody(cacheId, normalizedFolder, resolvedUidValidity, uid, parsed, { seen: true }));
+    timing.dbSaveMs = elapsedMs(tSave);
   }
-  return parsed;
+  return { ...parsed, _timing: timing };
 }));
 
 app.post('/api/seen', wrap(async req => {
@@ -1098,12 +1238,15 @@ app.post('/api/sync', wrap(async req => {
   const backfillEnvelopes = Boolean(req.body?.backfillEnvelopes);
   const syncBodies = Boolean(req.body?.syncBodies);
   const skipDelta = Boolean(req.body?.skipDelta);
+  const timing = { folder: normalizedFolder, backfillEnvelopes, syncBodies, skipDelta };
 
   let meta = await safeDb('getFolderMetaForSync', () => db.getFolderMeta(cacheId, normalizedFolder));
   let result = null;
   if (!skipDelta || !meta?.syncedAt) {
+    const tDelta = perfNow();
     result = await syncFolderFromImap(rawFolder);
     meta = await safeDb('getFolderMetaAfterDelta', () => db.getFolderMeta(cacheId, normalizedFolder));
+    timing.deltaMs = elapsedMs(tDelta);
   } else {
     result = {
       uidValidity: meta.uidValidity,
@@ -1116,7 +1259,9 @@ app.post('/api/sync', wrap(async req => {
 
   let fullySynced = Boolean(meta?.fullySynced);
   if (backfillEnvelopes && meta?.uidValidity && !fullySynced) {
+    const tBackfill = perfNow();
     const bf = await backfillOlderEnvelopes(rawFolder, meta);
+    timing.backfillMs = elapsedMs(tBackfill);
     fullySynced = bf.fullySynced;
     if (bf.backfilledCount > 0) result.changed = true;
   }
@@ -1124,10 +1269,16 @@ app.post('/api/sync', wrap(async req => {
   let syncedBodies = 0;
   let remainingBodies = 0;
   if (syncBodies && meta?.uidValidity) {
+    const tBodies = perfNow();
     const bodyRes = await syncBodiesBatch(rawFolder, meta.uidValidity, SYNC_BODY_BATCH_SIZE);
+    timing.bodiesMs = elapsedMs(tBodies);
     syncedBodies = bodyRes.syncedBodies;
     remainingBodies = bodyRes.remainingBodies;
   }
+
+  timing.syncedBodies = syncedBodies;
+  timing.remainingBodies = remainingBodies;
+  timing.fullySynced = fullySynced;
 
   return {
     ok: true,
@@ -1136,6 +1287,7 @@ app.post('/api/sync', wrap(async req => {
     fullySynced,
     syncedBodies,
     remainingBodies,
+    _timing: timing,
   };
 }));
 

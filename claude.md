@@ -75,6 +75,10 @@
   - Luôn bọc dữ liệu động bằng `esc()` khi nội suy HTML; với `#notice`, dựng DOM bằng `document.createElement` + `textContent` (không dùng `innerHTML`).
   - `api()` ánh xạ phản hồi lỗi không phải JSON có status `502`/`503`/`504` sang thông báo `'Máy chủ thư phản hồi quá chậm. Hãy thử lại.'` (và các lỗi `>= 500` khác sang thông báo kèm mã trạng thái).
   - Giữ `#side #logout { margin-top: auto }` để nút Đăng xuất luôn nằm cuối thanh bên.
+- **Đo hiệu năng & Nhật ký tải (`server.js` + `index.html`):**
+  - Server phát `[perf]` JSON log (Vercel Logs), HTTP header `Server-Timing` (khi `res.set` tồn tại) và trường `_timing` tùy chọn trên `GET /api/message`, `GET /api/list`, `POST /api/sync` (đo `coldStart`, `dbHit`, `dbLookupMs`/`dbQueryMs`/`dbMetaMs`, `imapConnectMs`, `imapPort`, `imapReused`, `imapRetried`, `imapLockMs`, `imapPreviewMs`, `imapBodyMs`, `fetchMode`, `rawBytes`, `messageSize`, `parseMs`, `dbSaveMs`, `totalMs`). **Không** thêm `_timing` vào `/api/send` hoặc `/api/save-sent`.
+  - Client giữ ring buffer `perfLogs` (tối đa `40` mục trong RAM, xóa khi `expireLogin`), ghi `console.info('[GaiaMail perf]', ...)` và hiển thị trong hộp thoại E-Ink `<dialog id="perf-dlg">` mở từ nút **"Nhật ký tải"** (`#open-perf-log`), có nút Sao chép / Xóa / Đóng. Client luôn tách `_timing` ra trước khi lưu cache L1/L2/`localStorage`, dựng `#perf-log-list` bằng `document.createElement` + `textContent` (không `innerHTML`).
+  - **Quy tắc bảo mật log:** Tuyệt đối **không** ghi thông tin đăng nhập, mã PIN, `DATABASE_URL`, tiêu đề thư, nội dung thư, tên tệp đính kèm hay địa chỉ email (`from`/`to`) vào `[perf]`, `Server-Timing` hoặc `perfLogs`.
 
 ---
 
