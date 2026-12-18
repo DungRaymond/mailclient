@@ -30,6 +30,8 @@ const LOGIN_WINDOW = 15 * 60 * 1000;
 const LOGIN_LIMIT = 5;
 let imap = null;
 let imapConnect = null;
+let imapLastActivityAt = 0;
+let imapActiveOps = 0;
 const IMAP_ENDPOINTS = [
   { port: 143, secure: false, doSTARTTLS: true },
   { port: 993, secure: true },
@@ -45,6 +47,8 @@ const PAGE_SIZE = 30;
 const IMAP_TIMEOUT = 20_000;
 const IMAP_CONNECT_TIMEOUT = 10_000;
 const IMAP_FALLBACK_DELAY = 1_500;
+const IMAP_IDLE_PROBE_MS = 15_000;
+const IMAP_PROBE_TIMEOUT = 2_500;
 const RETRYABLE_IMAP_ERRORS = new Set([
   'EConnectionClosed',
   'NoConnection',
@@ -125,8 +129,24 @@ const wrap = fn => async (req, res) => {
       return res.status(400).json({ error: 'Bản sao thư không hợp lệ.', code: 'INVALID_SENT_COPY' });
     }
     if (['ETIMEOUT', 'ETIMEDOUT', 'CONNECT_TIMEOUT', 'GREETING_TIMEOUT', 'LockTimeout'].includes(error.code)) {
+      console.error('API request failed:', {
+        method: req.method,
+        path: req.path,
+        code: error?.code,
+        responseStatus: error?.responseStatus,
+        serverResponseCode: error?.serverResponseCode,
+        message: error?.message,
+      });
       return res.status(504).json({ error: 'Máy chủ thư phản hồi quá chậm. Hãy thử lại.' });
     }
+    console.error('API request failed:', {
+      method: req.method,
+      path: req.path,
+      code: error?.code,
+      responseStatus: error?.responseStatus,
+      serverResponseCode: error?.serverResponseCode,
+      message: error?.message,
+    });
     res.status(400).json({ error: 'Yêu cầu không thành công' });
   }
 };
@@ -240,6 +260,7 @@ function connectBestImap(current) {
         settled = true;
         clearFallback();
         preferredImapPort = endpoint.port;
+        imapLastActivityAt = Date.now();
         const previous = imap;
         imap = client;
         closeRemaining(client);
@@ -280,9 +301,50 @@ function connectBestImap(current) {
     }
   });
 }
+function probeImapAlive(client) {
+  return new Promise(resolve => {
+    let done = false;
+    let timer = null;
+    const finish = ok => {
+      if (done) return;
+      done = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(ok);
+    };
+    timer = setTimeout(() => finish(false), IMAP_PROBE_TIMEOUT);
+    Promise.resolve()
+      .then(() => client.noop())
+      .then(() => finish(Boolean(client.usable)))
+      .catch(() => finish(false));
+  });
+}
 function connectForCurrentCredentials() {
   const current = need();
-  if (imap && imap.usable) return Promise.resolve(imap);
+  if (imap && imap.usable) {
+    if (imapConnect) return imapConnect;
+    if (imapActiveOps > 0 || Date.now() - imapLastActivityAt < IMAP_IDLE_PROBE_MS || typeof imap.noop !== 'function') {
+      return Promise.resolve(imap);
+    }
+    const candidate = imap;
+    const promise = probeImapAlive(candidate).then(alive => {
+      if (alive && imap === candidate && candidate.usable) {
+        imapLastActivityAt = Date.now();
+        return candidate;
+      }
+      discardImap(candidate);
+      return connectBestImap(current);
+    });
+    imapConnect = promise;
+    promise.then(() => {
+      if (imapConnect === promise) imapConnect = null;
+    }, () => {
+      if (imapConnect === promise) imapConnect = null;
+    });
+    return promise;
+  }
   if (imapConnect) return imapConnect;
   const promise = connectBestImap(current);
   imapConnect = promise;
@@ -299,12 +361,17 @@ function isStaleImapError(client, error) {
 async function withImap(fn, { retry = false } = {}) {
   const reused = Boolean(imap && imap.usable);
   const client = await connectForCurrentCredentials();
+  imapActiveOps++;
   try {
     return await fn(client);
   } catch (error) {
     if (!retry || !reused || !isStaleImapError(client, error)) throw error;
     discardImap(client);
-    return fn(await connectForCurrentCredentials());
+    const freshClient = await connectForCurrentCredentials();
+    return await fn(freshClient);
+  } finally {
+    imapActiveOps = Math.max(0, imapActiveOps - 1);
+    imapLastActivityAt = Date.now();
   }
 }
 const fmtAddr = a => (a || []).map(x => `${x.name || ''} <${x.address || ''}>`).join(', ');
@@ -424,7 +491,7 @@ function sentDateCriteria(from, to) {
 }
 
 async function readList(c, folder, { page, before, expectedValidity, dateCriteria }) {
-  const lock = await c.getMailboxLock(folder);
+  const lock = await c.getMailboxLock(folder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
   try {
     let total = c.mailbox.exists;
     const uidValidity = checkUidValidity(c.mailbox, expectedValidity);
@@ -454,10 +521,12 @@ async function readList(c, folder, { page, before, expectedValidity, dateCriteri
     const items = [];
     if (messages) {
       for await (const message of messages) {
+        if (!Number.isSafeInteger(message.uid)) continue;
         items.push({
           uid: message.uid,
-          seen: message.flags.has('\\Seen'),
+          seen: Boolean(message.flags?.has('\\Seen')),
           from: fmtAddr(message.envelope?.from),
+          to: fmtAddr(message.envelope?.to),
           subject: message.envelope?.subject || '(không có tiêu đề)',
           date: message.envelope?.date,
         });
@@ -503,7 +572,9 @@ function detachableParts(structure) {
 }
 
 async function readMessageContent(client, uid, message) {
-  if (message.source && message.source.length === message.size) return { source: message.source };
+  if (message.source && (message.source.length === message.size || message.source.length < messagePreviewBytes)) {
+    return { source: message.source };
+  }
 
   const parts = detachableParts(message.bodyStructure);
   if (parts && message.envelope) {
@@ -532,11 +603,14 @@ async function readMessageContent(client, uid, message) {
   return { source: full?.source };
 }
 
-app.get('/api/message', wrap(req => withImap(async c => {
+app.get('/api/message', wrap(req => {
+  const folder = typeof req.query.folder === 'string' ? req.query.folder.trim() : '';
   const uid = parseUid(req.query.uid);
+  if (!folder) throw new Error('Thư mục không hợp lệ');
   if (!uid) throw new Error('UID không hợp lệ');
-  let content;
-  const lock = await c.getMailboxLock(req.query.folder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+  return withImap(async c => {
+    let content;
+    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
   try {
     checkUidValidity(c.mailbox, req.query.uidValidity);
     const msg = await c.fetchOne(uid, {
@@ -567,18 +641,23 @@ app.get('/api/message', wrap(req => withImap(async c => {
     html, text: p.text || '',
     attachments: (p.attachments || []).map(a => a.filename || 'tệp').concat(content.attachments || []),
   };
-}, { retry: true })));
+  }, { retry: true });
+}));
 
-app.post('/api/delete', wrap(req => withImap(async c => {
+app.post('/api/delete', wrap(req => {
+  const folder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : '';
   const uid = parseUid(req.body?.uid);
+  if (!folder) throw new Error('Thư mục không hợp lệ');
   if (!uid) throw new Error('UID không hợp lệ');
-  const lock = await c.getMailboxLock(req.body.folder);
-  try {
-    checkUidValidity(c.mailbox, req.body.uidValidity);
-    if (!await c.messageDelete(uid, { uid: true })) throw new Error('Không thể xóa thư');
-    return { ok: true };
-  } finally { lock.release(); }
-})));
+  return withImap(async c => {
+    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+    try {
+      checkUidValidity(c.mailbox, req.body.uidValidity);
+      if (!await c.messageDelete(uid, { uid: true })) throw new Error('Không thể xóa thư');
+      return { ok: true };
+    } finally { lock.release(); }
+  });
+}));
 
 function parseComposePayload(rawBody) {
   const to = typeof rawBody?.to === 'string' ? rawBody.to.trim() : '';
@@ -688,46 +767,52 @@ function classifySaveError(error) {
 async function attemptSaveToSent({ raw, messageId, date, checkExisting }) {
   const reused = Boolean(imap && imap.usable);
   let client = await connectForCurrentCredentials();
-  let folders;
+  imapActiveOps++;
   try {
-    folders = await client.list();
-  } catch (error) {
-    if (!reused || !isStaleImapError(client, error)) throw error;
-    discardImap(client);
-    client = await connectForCurrentCredentials();
-    folders = await client.list();
-  }
-  const destination = sentFolderFromList(folders);
-  if (!destination) {
-    console.error('Sent folder not found when saving sent message:', {
-      folders: folders.map(f => ({ path: f.path, specialUse: f.specialUse, flags: [...(f.flags || [])] })),
-    });
-    return { saved: false, reason: 'sent_folder_not_found', retryable: false };
-  }
-  try {
-    const sentDate = new Date(date);
-    if (checkExisting) {
-      const lock = await client.getMailboxLock(destination, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
-      try {
-        const existing = await client.search({ header: { 'message-id': messageId } }, { uid: true });
-        if (Array.isArray(existing) && existing.length > 0) {
-          return { saved: true, sentFolder: destination, alreadySaved: true };
-        }
-        const result = await client.append(destination, raw, ['\\Seen'], sentDate);
-        return result
-          ? { saved: true, sentFolder: destination }
-          : { saved: false, reason: 'imap_error', retryable: true };
-      } finally {
-        lock.release();
-      }
+    let folders;
+    try {
+      folders = await client.list();
+    } catch (error) {
+      if (!reused || !isStaleImapError(client, error)) throw error;
+      discardImap(client);
+      client = await connectForCurrentCredentials();
+      folders = await client.list();
     }
-    const result = await client.append(destination, raw, ['\\Seen'], sentDate);
-    return result
-      ? { saved: true, sentFolder: destination }
-      : { saved: false, reason: 'imap_error', retryable: true };
-  } catch (error) {
-    if (isStaleImapError(client, error)) discardImap(client);
-    throw error;
+    const destination = sentFolderFromList(folders);
+    if (!destination) {
+      console.error('Sent folder not found when saving sent message:', {
+        folders: folders.map(f => ({ path: f.path, specialUse: f.specialUse, flags: [...(f.flags || [])] })),
+      });
+      return { saved: false, reason: 'sent_folder_not_found', retryable: false };
+    }
+    try {
+      const sentDate = new Date(date);
+      if (checkExisting) {
+        const lock = await client.getMailboxLock(destination, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+        try {
+          const existing = await client.search({ header: { 'message-id': messageId } }, { uid: true });
+          if (Array.isArray(existing) && existing.length > 0) {
+            return { saved: true, sentFolder: destination, alreadySaved: true };
+          }
+          const result = await client.append(destination, raw, ['\\Seen'], sentDate);
+          return result
+            ? { saved: true, sentFolder: destination }
+            : { saved: false, reason: 'imap_error', retryable: true };
+        } finally {
+          lock.release();
+        }
+      }
+      const result = await client.append(destination, raw, ['\\Seen'], sentDate);
+      return result
+        ? { saved: true, sentFolder: destination }
+        : { saved: false, reason: 'imap_error', retryable: true };
+    } catch (error) {
+      if (isStaleImapError(client, error)) discardImap(client);
+      throw error;
+    }
+  } finally {
+    imapActiveOps = Math.max(0, imapActiveOps - 1);
+    imapLastActivityAt = Date.now();
   }
 }
 

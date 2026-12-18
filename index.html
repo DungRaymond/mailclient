@@ -124,7 +124,15 @@ const listMaxAge = 60_000;
 const deviceMaxAge = 7 * 24 * 60 * 60_000;
 const cachedMessageLimit = 300;
 const listCacheKey = name => `list:${name}`;
+const listTimeout = 25_000;
 const messageTimeout = 30_000;
+const messageCacheLimit = 20;
+const messageBodyCache = new Map();
+const sentFolderNames = new Set(['sent', 'sent mail', 'sent items', 'sent messages', 'đã gửi', 'da gui']);
+const isSentFolder = name => {
+  const leaf = String(name || '').replace(/^INBOX\./i, '').split(/[./]/).pop().trim().toLocaleLowerCase();
+  return sentFolderNames.has(leaf);
+};
 const composeFileLimit = 3 * 1024 * 1024;
 const composeFileCountLimit = 10;
 const pendingSentPrefix = 'gaia-mail:pending-sent:v1:';
@@ -171,6 +179,31 @@ function rememberEntry(key, value, savedAt = Date.now()) {
 
 function forgetEntry(key) {
   if (deviceEntries.delete(key)) persistDeviceEntries();
+}
+
+function markEntryStale(key) {
+  const entry = cachedEntry(key);
+  if (!entry) return;
+  rememberEntry(key, entry.value, Date.now() - listMaxAge - 1);
+}
+
+function messageBodyCacheKey(folderName, uidValidity, uid) {
+  return `${folderName}\0${uidValidity || ''}\0${uid}`;
+}
+
+function rememberMessageBody(key, value) {
+  messageBodyCache.delete(key);
+  messageBodyCache.set(key, value);
+  while (messageBodyCache.size > messageCacheLimit) {
+    messageBodyCache.delete(messageBodyCache.keys().next().value);
+  }
+}
+
+function forgetFolderMessageBodies(folderName) {
+  const prefix = `${folderName}\0`;
+  for (const key of messageBodyCache.keys()) {
+    if (key.startsWith(prefix)) messageBodyCache.delete(key);
+  }
 }
 
 function isValidPendingItem(item) {
@@ -481,7 +514,7 @@ async function flushPendingSent(manual = false) {
             persistPendingSent();
             savedAny = true;
             if (result.sentFolder) {
-              forgetEntry(listCacheKey(result.sentFolder));
+              markEntryStale(listCacheKey(result.sentFolder));
               if (folder === result.sentFolder) load(true);
             }
           } else {
@@ -557,7 +590,13 @@ async function api(path, body, signal) {
       const data = await response.json();
       message = data.error || message;
       code = data.code || '';
-    } catch {}
+    } catch {
+      if (response.status === 502 || response.status === 503 || response.status === 504) {
+        message = 'Máy chủ thư phản hồi quá chậm. Hãy thử lại.';
+      } else if (response.status >= 500) {
+        message = `Máy chủ gặp lỗi (${response.status}). Hãy thử lại.`;
+      }
+    }
     if (response.status === 401 && path !== 'login' && path !== 'session' && requestGeneration === authGeneration) {
       expireLogin(message);
     }
@@ -610,6 +649,7 @@ function expireLogin(message = '') {
   listBusy = false;
   deviceStorageKey = '';
   deviceEntries.clear();
+  messageBodyCache.clear();
   resetReader();
   $('#cf').reset();
   composeFiles = [];
@@ -636,7 +676,7 @@ function showMailbox({ cacheId } = {}) {
   renderNotice();
   folders();
   load();
-  if (pendingSent.some(item => !item.blocked)) flushPendingSent(false);
+  if (pendingSent.some(item => !item.blocked)) schedulePendingFlush(1_500);
   focusListOrToggle();
 }
 
@@ -719,11 +759,16 @@ function updateFolderSelection() {
 }
 
 function messageRows(items) {
-  return items.map(message =>
-    `<article class="it${message.seen ? '' : ' new'}${cur?.folder === folder && cur.uid === message.uid ? ' on' : ''}" tabindex="0" role="button" data-u="${message.uid}">
-      <div class="a"><span class="n">${esc(message.from.replace(/<.*>/,'').trim() || message.from)}</span><span class="meta date">${fmt(message.date)}</span></div>
+  const sentView = isSentFolder(folder);
+  return items.map(message => {
+    const rawParty = sentView && message.to ? message.to : message.from;
+    const party = rawParty.replace(/<.*>/,'').trim() || rawParty;
+    const displayParty = sentView && message.to ? `Đến: ${party}` : party;
+    return `<article class="it${message.seen ? '' : ' new'}${cur?.folder === folder && cur.uid === message.uid ? ' on' : ''}" tabindex="0" role="button" data-u="${message.uid}">
+      <div class="a"><span class="n">${esc(displayParty)}</span><span class="meta date">${fmt(message.date)}</span></div>
       <div class="s">${esc(message.subject)}</div>
-    </article>`).join('');
+    </article>`;
+  }).join('');
 }
 
 function updateListControls() {
@@ -751,6 +796,7 @@ function validListSnapshot(entry) {
     (result.nextBefore === null || Number.isSafeInteger(result.nextBefore)) &&
     Array.isArray(result.items) && result.items.length <= cachedMessageLimit && result.items.every(item =>
       Number.isSafeInteger(item?.uid) && typeof item.from === 'string' &&
+      (item.to === undefined || typeof item.to === 'string') &&
       (!item.date || Number.isFinite(new Date(item.date).getTime())));
 }
 
@@ -764,12 +810,17 @@ function rememberList(key, { items, total, uidValidity, nextBefore }, savedAt = 
 function keepCachedOlder(result, cached) {
   if (!validListSnapshot(cached)) return result;
   const previous = cached.value;
-  if (result.uidValidity !== previous.uidValidity || result.total !== previous.total ||
-      previous.items.length <= result.items.length || !result.items.length ||
-      !result.items.every((item, index) => item.uid === previous.items[index].uid)) return result;
+  if (result.uidValidity !== previous.uidValidity || !result.items.length || !previous.items.length) return result;
+  const delta = result.total - previous.total;
+  if (!Number.isSafeInteger(delta) || delta < 0 || delta >= result.items.length) return result;
+  const overlapCount = result.items.length - delta;
+  if (previous.items.length <= overlapCount) return result;
+  for (let i = 0; i < overlapCount; i++) {
+    if (result.items[delta + i].uid !== previous.items[i].uid) return result;
+  }
   return {
     ...result,
-    items: result.items.concat(previous.items.slice(result.items.length)),
+    items: result.items.concat(previous.items.slice(overlapCount)),
     nextBefore: previous.nextBefore,
   };
 }
@@ -790,7 +841,13 @@ async function load(refresh = false) {
   const useDeviceCache = filter === noDateFilter;
   const key = listCacheKey(targetFolder);
   listAbort?.abort();
-  listAbort = new AbortController();
+  const controller = new AbortController();
+  listAbort = controller;
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('Máy chủ thư phản hồi quá chậm.', 'TimeoutError'));
+  }, listTimeout);
   listBusy = false;
   $('#list-title').textContent = nice(folder);
   $('#list-status').textContent = '';
@@ -801,7 +858,10 @@ async function load(refresh = false) {
   const cached = useDeviceCache ? cachedEntry(key) : null;
   if (!refresh && validListSnapshot(cached)) {
     renderList(cached.value, cached.savedAt);
-    if (Date.now() - cached.savedAt < listMaxAge) return;
+    if (Date.now() - cached.savedAt < listMaxAge) {
+      clearTimeout(timeout);
+      return;
+    }
   }
   listBusy = true;
   updateListControls();
@@ -812,7 +872,7 @@ async function load(refresh = false) {
   }
   try {
     const query = listQuery(targetFolder, filter);
-    const result = await api(`list?${query}`, null, listAbort.signal);
+    const result = await api(`list?${query}`, null, controller.signal);
     if (request !== listRequest || generation !== authGeneration) return;
     const canSave = useDeviceCache && revision === cacheRevision;
     const list = canSave ? keepCachedOlder(result, cachedEntry(key)) : result;
@@ -820,14 +880,16 @@ async function load(refresh = false) {
     $('#list-status').textContent = '';
     renderList(list);
   } catch (error) {
-    if (error.name === 'AbortError' || request !== listRequest || generation !== authGeneration) return;
+    if ((!timedOut && error.name === 'AbortError') || request !== listRequest || generation !== authGeneration) return;
+    const errText = timedOut ? 'Máy chủ thư phản hồi quá chậm.' : error.message;
     if (activeList) {
-      $('#list-status').textContent = 'Không cập nhật được danh sách. Có thể dùng nút Làm mới để thử lại.';
+      $('#list-status').textContent = `Không cập nhật được danh sách: ${errText}`;
     } else {
-      $('#list-body').innerHTML = `<div class="err" style="padding:22px" role="alert">Không tải được thư: ${esc(error.message)}<br><button class="btn ghost" id="retry-list" type="button">Thử lại</button></div>`;
+      $('#list-body').innerHTML = `<div class="err" style="padding:22px" role="alert">Không tải được thư: ${esc(errText)}<br><button class="btn ghost" id="retry-list" type="button">Thử lại</button></div>`;
       $('#retry-list').onclick = () => load(true);
     }
   } finally {
+    clearTimeout(timeout);
     if (request === listRequest && generation === authGeneration) {
       listBusy = false;
       updateListControls();
@@ -845,13 +907,19 @@ async function loadOlder() {
   query.set('before', current.nextBefore);
   if (current.uidValidity) query.set('uidValidity', current.uidValidity);
   listAbort?.abort();
-  listAbort = new AbortController();
+  const controller = new AbortController();
+  listAbort = controller;
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('Máy chủ thư phản hồi quá chậm.', 'TimeoutError'));
+  }, listTimeout);
   const focusOnArrival = document.activeElement === $('#load-older');
   listBusy = true;
   updateListControls();
   $('#list-status').textContent = 'Đang tải thư cũ hơn…';
   try {
-    const result = await api(`list?${query}`, null, listAbort.signal);
+    const result = await api(`list?${query}`, null, controller.signal);
     if (request !== listRequest || generation !== authGeneration) return;
     const loaded = new Set(current.items.map(item => item.uid));
     const older = result.items.filter(item => !loaded.has(item.uid));
@@ -867,14 +935,17 @@ async function loadOlder() {
       $('#list-body').querySelector(`[data-u="${older[0].uid}"]`)?.focus();
     }
   } catch (error) {
-    if (request !== listRequest || generation !== authGeneration || error.name === 'AbortError') return;
+    if (request !== listRequest || generation !== authGeneration || (!timedOut && error.name === 'AbortError')) return;
     if (error.status === 409) {
       forgetEntry(listCacheKey(folder));
+      forgetFolderMessageBodies(folder);
       load(true);
       return;
     }
-    $('#list-status').textContent = `Không tải được thư cũ hơn: ${error.message}`;
+    const errText = timedOut ? 'Máy chủ thư phản hồi quá chậm.' : error.message;
+    $('#list-status').textContent = `Không tải được thư cũ hơn: ${errText}`;
   } finally {
+    clearTimeout(timeout);
     if (request === listRequest && generation === authGeneration) {
       listBusy = false;
       updateListControls();
@@ -894,59 +965,30 @@ function applyDateFilter(filter) {
   load();
 }
 
-async function openMessage(selectedUid) {
-  const generation = authGeneration;
-  const selectedFolder = folder;
-  const uidValidity = activeList?.uidValidity;
-  if (deletingMessage?.folder === selectedFolder && deletingMessage.uid === selectedUid) return;
-  const request = ++messageRequest;
-  cur = null;
-  if (messageAbort) messageAbort.abort();
-  const controller = new AbortController();
-  messageAbort = controller;
-  const timeout = setTimeout(() => {
-    controller.abort(new DOMException('Máy chủ thư phản hồi quá chậm.', 'TimeoutError'));
-  }, messageTimeout);
-  document.querySelectorAll('.it.on').forEach(element => element.classList.remove('on'));
-  $('#list-body').querySelector(`[data-u="${selectedUid}"]`)?.classList.add('on');
-  $('#app').classList.add('reading');
-  clearReaderContent();
-  $('#read').insertAdjacentHTML('beforeend', '<p class="meta reader-state">Đang mở thư…</p>');
-  $('#rp').disabled = true;
-  $('#dl').disabled = true;
-  if ($('#back').getClientRects().length) $('#back').focus();
-  try {
-    const query = new URLSearchParams({ folder: selectedFolder, uid: selectedUid });
-    if (uidValidity) query.set('uidValidity', uidValidity);
-    const message = await api(`message?${query}`, null, controller.signal);
-    if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) return;
-    if (uidValidity && activeList?.uidValidity !== uidValidity) {
-      $('#read .reader-state').textContent = 'Hộp thư đã thay đổi. Hãy chọn lại thư.';
-      return;
-    }
-    cur = {...message, uid:selectedUid, folder:selectedFolder, uidValidity};
-    const markSeen = row => row.uid === selectedUid ? { ...row, seen: true } : row;
-    if (activeList) activeList.items = activeList.items.map(markSeen);
-    const key = listCacheKey(selectedFolder);
-    const cached = cachedEntry(key);
-    if (validListSnapshot(cached) && cached.value.uidValidity === uidValidity &&
-        cached.value.items.some(row => row.uid === selectedUid && !row.seen)) {
-      const items = cached.value.items.map(markSeen);
-      rememberEntry(key, { ...cached.value, items }, cached.savedAt);
-    }
-    const selectedRow = $('#list-body').querySelector(`[data-u="${selectedUid}"]`);
-    selectedRow?.classList.remove('new');
-    selectedRow?.classList.add('on');
-    $('#read').querySelector('.reader-state')?.remove();
-    const body = message.html || `<pre style="white-space:pre-wrap;font-family:inherit">${esc(message.text || '')}</pre>`;
-    const imageHint = /<img\b[^>]*\bsrc="https:/i.test(message.html || '')
-      ? '<p class="meta">Nếu ảnh bên ngoài không hiện, nguồn ảnh có thể yêu cầu đăng nhập hoặc không cho phép nhúng.</p>' : '';
-    const attachmentNames = message.attachments.map(name => `<li>${esc(name)}</li>`).join('');
-    const attachmentBlock = message.attachments.length
-      ? `<details class="attachments"><summary>Đính kèm (${message.attachments.length})</summary><ul class="attachment-list">${attachmentNames}</ul></details>`
-      : '';
-    $('#read').insertAdjacentHTML('beforeend', '<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>');
-    $('#read iframe').srcdoc = `<!doctype html><html lang="vi"><head><meta charset="utf-8">
+function renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message) {
+  cur = { ...message, uid: selectedUid, folder: selectedFolder, uidValidity };
+  const markSeen = row => row.uid === selectedUid ? { ...row, seen: true } : row;
+  if (activeList) activeList.items = activeList.items.map(markSeen);
+  const key = listCacheKey(selectedFolder);
+  const cached = cachedEntry(key);
+  if (validListSnapshot(cached) && cached.value.uidValidity === uidValidity &&
+      cached.value.items.some(row => row.uid === selectedUid && !row.seen)) {
+    const items = cached.value.items.map(markSeen);
+    rememberEntry(key, { ...cached.value, items }, cached.savedAt);
+  }
+  const selectedRow = $('#list-body').querySelector(`[data-u="${selectedUid}"]`);
+  selectedRow?.classList.remove('new');
+  selectedRow?.classList.add('on');
+  $('#read').querySelector('.reader-state')?.remove();
+  const body = message.html || `<pre style="white-space:pre-wrap;font-family:inherit">${esc(message.text || '')}</pre>`;
+  const imageHint = /<img\b[^>]*\bsrc="https:/i.test(message.html || '')
+    ? '<p class="meta">Nếu ảnh bên ngoài không hiện, nguồn ảnh có thể yêu cầu đăng nhập hoặc không cho phép nhúng.</p>' : '';
+  const attachmentNames = message.attachments.map(name => `<li>${esc(name)}</li>`).join('');
+  const attachmentBlock = message.attachments.length
+    ? `<details class="attachments"><summary>Đính kèm (${message.attachments.length})</summary><ul class="attachment-list">${attachmentNames}</ul></details>`
+    : '';
+  $('#read').insertAdjacentHTML('beforeend', '<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>');
+  $('#read iframe').srcdoc = `<!doctype html><html lang="vi"><head><meta charset="utf-8">
       <meta name="referrer" content="no-referrer">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
       <style>
@@ -964,16 +1006,62 @@ async function openMessage(selectedUid) {
       </head><body><header class="mail-info"><h1>${esc(message.subject || '(Không có tiêu đề)')}</h1>
       <div class="mail-meta"><div><b>Từ:</b> ${esc(message.from)}</div><div><b>Đến:</b> ${esc(message.to)}</div><div>${esc(fmt(message.date))}</div>${attachmentBlock}</div>
       ${imageHint}</header><main class="message-body">${body}</main></body></html>`;
-    $('#rp').disabled = false;
-    $('#dl').disabled = Boolean(deletingMessage);
+  $('#rp').disabled = false;
+  $('#dl').disabled = Boolean(deletingMessage);
+}
+
+async function openMessage(selectedUid) {
+  const generation = authGeneration;
+  const selectedFolder = folder;
+  const uidValidity = activeList?.uidValidity;
+  if (deletingMessage?.folder === selectedFolder && deletingMessage.uid === selectedUid) return;
+  const request = ++messageRequest;
+  cur = null;
+  if (messageAbort) messageAbort.abort();
+  const controller = new AbortController();
+  messageAbort = controller;
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('Máy chủ thư phản hồi quá chậm.', 'TimeoutError'));
+  }, messageTimeout);
+  document.querySelectorAll('.it.on').forEach(element => element.classList.remove('on'));
+  $('#list-body').querySelector(`[data-u="${selectedUid}"]`)?.classList.add('on');
+  $('#app').classList.add('reading');
+  clearReaderContent();
+  $('#read').insertAdjacentHTML('beforeend', '<p class="meta reader-state">Đang mở thư…</p>');
+  $('#rp').disabled = true;
+  $('#dl').disabled = true;
+  if ($('#back').getClientRects().length) $('#back').focus();
+  const cacheKey = uidValidity ? messageBodyCacheKey(selectedFolder, uidValidity, selectedUid) : '';
+  const cachedMessage = cacheKey ? messageBodyCache.get(cacheKey) : null;
+  if (cachedMessage) {
+    clearTimeout(timeout);
+    rememberMessageBody(cacheKey, cachedMessage);
+    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, cachedMessage);
+    return;
+  }
+  try {
+    const query = new URLSearchParams({ folder: selectedFolder, uid: selectedUid });
+    if (uidValidity) query.set('uidValidity', uidValidity);
+    const message = await api(`message?${query}`, null, controller.signal);
+    if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) return;
+    if (uidValidity && activeList?.uidValidity !== uidValidity) {
+      $('#read .reader-state').textContent = 'Hộp thư đã thay đổi. Hãy chọn lại thư.';
+      return;
+    }
+    if (cacheKey) rememberMessageBody(cacheKey, message);
+    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message);
   } catch (error) {
-    if (error.name !== 'AbortError' && request === messageRequest && generation === authGeneration) {
+    if ((timedOut || error.name !== 'AbortError') && request === messageRequest && generation === authGeneration) {
       if (error.status === 409 || error.status === 404) {
         forgetEntry(listCacheKey(selectedFolder));
+        forgetFolderMessageBodies(selectedFolder);
         load(true);
       }
+      const errText = timedOut ? 'Máy chủ thư phản hồi quá chậm.' : error.message;
       $('#read').querySelector('.reader-state')?.remove();
-      $('#read').insertAdjacentHTML('beforeend', `<p class="err reader-state" role="alert">Không mở được thư: ${esc(error.message)}</p>`);
+      $('#read').insertAdjacentHTML('beforeend', `<p class="err reader-state" role="alert">Không mở được thư: ${esc(errText)}</p>`);
       if (error.status !== 409 && error.status !== 404) {
         const retry = document.createElement('button');
         retry.type = 'button';
@@ -999,7 +1087,20 @@ async function deleteCurrent() {
   try {
     await api('delete', {folder:target.folder, uid:target.uid, uidValidity:target.uidValidity});
     if (generation !== authGeneration) return;
-    forgetEntry(listCacheKey(target.folder));
+    messageBodyCache.delete(messageBodyCacheKey(target.folder, target.uidValidity, target.uid));
+    const deletedKey = listCacheKey(target.folder);
+    const deletedCache = cachedEntry(deletedKey);
+    if (validListSnapshot(deletedCache) && deletedCache.value.uidValidity === target.uidValidity) {
+      const remaining = deletedCache.value.items.filter(item => item.uid !== target.uid);
+      const removed = remaining.length < deletedCache.value.items.length;
+      rememberEntry(deletedKey, {
+        ...deletedCache.value,
+        items: remaining,
+        total: removed ? Math.max(remaining.length, deletedCache.value.total - 1) : deletedCache.value.total,
+      }, Date.now() - listMaxAge - 1);
+    } else {
+      markEntryStale(deletedKey);
+    }
     if (folder !== target.folder) return;
     if (activeList && activeList.uidValidity === target.uidValidity) {
       const count = activeList.items.length;
@@ -1017,6 +1118,7 @@ async function deleteCurrent() {
     if (generation !== authGeneration) return;
     if (error.status === 409) {
       forgetEntry(listCacheKey(target.folder));
+      forgetFolderMessageBodies(target.folder);
       if (folder === target.folder) load(true);
     }
     if (cur?.folder === target.folder && cur.uid === target.uid && cur.uidValidity === target.uidValidity) {
@@ -1160,6 +1262,7 @@ $('#load-older').onclick = loadOlder;
 $('#clear-device-cache').onclick = () => {
   cacheRevision++;
   deviceEntries.clear();
+  messageBodyCache.clear();
   try { if (deviceStorageKey) localStorage.removeItem(deviceStorageKey); }
   catch { /* storage is unavailable */ }
   if (pendingSent.some(item => !item.persisted)) persistPendingSent();
@@ -1256,7 +1359,7 @@ $('#cf').onsubmit = async event => {
     composeFiles = [];
     renderComposeFiles();
     const sentFolder = result.sentFolder;
-    if (sentFolder) forgetEntry(listCacheKey(sentFolder));
+    if (sentFolder) markEntryStale(listCacheKey(sentFolder));
     if (result.saved === false) {
       if (!result.pendingCopy) {
         showTransientNotice('Thư đã gửi nhưng chưa lưu được trong Đã gửi. Không gửi lại thư này.', 0);

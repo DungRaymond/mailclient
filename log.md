@@ -1,0 +1,57 @@
+# Nhật ký Dự án & Báo cáo Audit — Gaia Mail
+
+## 1. Lịch sử thay đổi chính (theo Git & quá trình phát triển)
+- `8ad9956` — Giao diện Gaia Mail ban đầu và tối ưu hiệu năng IMAP cơ bản.
+- `5073a6e` — Thêm đăng nhập mã PIN, lưu thư vào `Đã gửi` và cấu hình build cho Vercel.
+- `f654a8c` — Thêm bộ nhớ đệm metadata trên thiết bị (`localStorage`, `deviceMaxAge` 7 ngày) và phân trang tải thư cũ hơn (`loadOlder`).
+- `729035e` — Ký session không trạng thái (`scryptSync` + HMAC) hoạt động đồng nhất giữa nhiều worker Vercel.
+- `df4d199` — Thêm bộ lọc danh sách thư theo ngày gửi (`dateFrom` / `dateTo`).
+- `e79186e`, `a60c5aa`, `b958ce8`, `38b01d7`, `3b89c3d` — Cải thiện trình đọc thư trên mobile, thu gọn danh sách đính kèm, đặt timeout và nút thử lại khi mở thư, tối ưu `detachableParts` (chỉ tải phần hiển thị + header MIME thay vì tải cả tệp đính kèm lớn), và hỗ trợ gửi tệp đính kèm (tối đa 10 tệp / 3 MB).
+- `829f443` — Chuyển kết nối IMAP sang cổng `143` (`STARTTLS`).
+- `4c290ce` —
+  - Xử lý máy chủ email luân phiên cổng IMAP `143` / `993` bằng kết nối song song có độ trễ (`Happy Eyeballs` 1.5s), bỏ lỗi đảo cổng khi đóng kết nối rỗi, thêm retry kết nối cũ bị đứt ngầm.
+  - Thêm cơ chế lưu bền vững bản sao thư đã gửi: `Message-ID` & `Date` cố định, chữ ký HMAC `sentCopyKey`, `POST /api/save-sent` chống trùng qua `UID SEARCH HEADER MESSAGE-ID`, hàng đợi `localStorage` tách biệt (`gaia-mail:pending-sent:v1:*`) và tự động thử lưu lại vô hạn.
+  - Đưa nút `#logout` xuống cuối sidebar (`#side #logout { margin-top: auto }`).
+
+---
+
+## 2. Báo cáo Audit: Mục `Đã gửi` & Toàn bộ Dự án (2026-12-18)
+
+### Các vấn đề phát hiện ở mục `Đã gửi` và luồng tải/mở thư (đã khắc phục)
+1. **Xóa trắng cache mục `Đã gửi` mỗi khi gửi hoặc xóa thư (`index.html`):**
+   - *Nguyên nhân:* `#cf.onsubmit`, `flushPendingSent` và `deleteCurrent` gọi `forgetEntry(listCacheKey(sentFolder))`, xóa sạch danh sách đã cache trong `localStorage` và `deviceEntries`. Lần mở `Đã gửi` tiếp theo bị mất cache hoàn toàn và phải chờ fetch lại từ đầu.
+   - *Khắc phục:* Thay bằng `markEntryStale(key)` (đặt `savedAt = Date.now() - listMaxAge - 1`) để hiển thị ngay cache cũ và âm thầm làm mới ở nền; đồng thời cập nhật `keepCachedOlder` tính `delta = result.total - previous.total` để giữ lại các trang thư cũ đã tải trước đó khi có thư mới được thêm vào đầu `Đã gửi`.
+2. **Socket IMAP chết ngầm gây treo đủ `20` giây (`server.js`):**
+   - *Nguyên nhân:* `connectForCurrentCredentials()` tin vào `imap.usable` mà không kiểm tra socket còn sống sau thời gian rỗi trên serverless/NAT; khi socket bị đóng ngầm ở phía server, lệnh `list`/`fetch` đầu tiên phải chờ đủ `socketTimeout = 20_000` ms mới lỗi.
+   - *Khắc phục:* Thêm `probeImapAlive(client)` (`NOOP` với timeout `2_500` ms) khi kết nối rỗi quá `15_000` ms (`IMAP_IDLE_PROBE_MS`), theo dõi `imapActiveOps` để không probe khi đang có lệnh chạy song song.
+3. **Danh sách `Đã gửi` hiển thị người gửi (chính mình) thay vì người nhận (`server.js` & `index.html`):**
+   - *Nguyên nhân:* `readList` chỉ trả về `from`, không trả về `to`.
+   - *Khắc phục:* Bổ sung `to: fmtAddr(message.envelope?.to)` trong `readList` và hiển thị `Đến: ...` ở `messageRows` khi đang xem thư mục `Đã gửi` (`isSentFolder`).
+4. **Lỗi "không tải được thư" trên iOS Safari khi timeout và khi thiếu `folder` / `flags` (`index.html` & `server.js`):**
+   - *Nguyên nhân:*
+     - `load()` và `loadOlder()` không có client-side `AbortController` timeout, có thể treo vô hạn nếu kết nối bị nghẽn.
+     - `openMessage()` có `messageTimeout` `30s`, nhưng trên iOS Safari `controller.abort(DOMException('...', 'TimeoutError'))` vẫn ném `error.name === 'AbortError'`, khiến nhánh `catch` bỏ qua lỗi và kẹt vĩnh viễn ở màn hình `"Đang mở thư…"`.
+     - `/api/message` và `/api/delete` không kiểm tra/chuẩn hóa `folder` (`folderKey`), và `/api/delete` + `readList` thiếu `acquireTimeout` trên `getMailboxLock`.
+     - `readMessageContent` chỉ nhận preview nếu `source.length === message.size`, nên nếu server báo `RFC822.SIZE` lệch vài byte sẽ ép tải lại toàn bộ thư qua `source: true`.
+   - *Khắc phục:*
+     - Thêm `listTimeout` (`25_000` ms) cho `load`/`loadOlder` và cờ `timedOut = true` cho cả `load`, `loadOlder`, `openMessage` để hiển thị thông báo timeout rõ ràng kèm nút thử lại trên mọi trình duyệt kể cả iOS Safari.
+     - Kiểm tra `folder` bắt buộc, chuẩn hóa `folderKey(folder)`, và truyền `{ acquireTimeout: MAILBOX_LOCK_TIMEOUT }` cho mọi `getMailboxLock`.
+     - Trong `readMessageContent`, chấp nhận preview khi `message.source.length === message.size || message.source.length < messagePreviewBytes`.
+     - Guard `!Number.isSafeInteger(message.uid)` và `message.flags?.has('\\Seen')` trong `readList`.
+5. **Mở lại thư vừa xem vẫn phải gọi IMAP lại & tranh chấp lock lúc đăng nhập (`index.html`):**
+   - *Khắc phục:* Thêm `messageBodyCache` (LRU tối đa `20` thư trong RAM) để mở lại thư tức thì mà không làm phình `localStorage`; đổi `flushPendingSent(false)` trong `showMailbox` thành `schedulePendingFlush(1_500)` để tránh tranh lock IMAP với `folders()`/`load()` ngay lúc vừa đăng nhập.
+6. **Thiếu log chẩn đoán cho các API đọc/xóa (`server.js`):**
+   - *Khắc phục:* Bổ sung `console.error` an toàn (chỉ ghi `method`, `path`, `code`, `responseStatus`, `serverResponseCode`, `message`) trong `wrap()`.
+
+### Bổ sung sau audit lại (2026-12-18)
+- **Xóa thư khỏi cache danh sách ngay lập tức (`index.html`):** `deleteCurrent()` lọc bỏ thư vừa xóa khỏi `cachedEntry(listCacheKey(target.folder))` (giảm `total` nếu có trong cache) và đặt `savedAt = Date.now() - listMaxAge - 1`, tránh việc thư vừa xóa hiện thoáng qua khi mở lại thư mục.
+- **Thông báo rõ ràng cho lỗi nền tảng không phải JSON (`index.html`):** `api()` hiển thị `'Máy chủ thư phản hồi quá chậm. Hãy thử lại.'` khi nhận `502`/`503`/`504` dạng HTML (như trang lỗi gateway/timeout của Vercel) và thông báo kèm mã lỗi cho các HTTP `>= 500` khác.
+- **Không thêm `vercel.json`:** Chủ động không tạo `vercel.json` vì dự án đang triển khai Express zero-config (`server.js` gọi `app.listen`) và chưa biết cấu hình project trên Vercel — nếu khai báo `functions` glob không khớp, Vercel sẽ fail build. Nếu thực tế gặp lỗi 504, nên kiểm tra duration/logs và tăng `maxDuration` trực tiếp trên Vercel Dashboard.
+
+---
+
+### Các điểm hạn chế đã biết (Backlog / Lưu ý)
+- **Hai mục "Thư rác" trên giao diện:** Nếu mail server có cả `Junk` và `spam`, `label` trong `index.html` hiện ánh xạ cả hai thành `'Thư rác'` (chức năng vẫn đúng theo đường dẫn thật `data-f`).
+- **Rate-limit & thu hồi session đa worker:** `failedLogins` và `revokedSessions` lưu trong RAM từng worker Vercel; nếu có nhiều instance chạy song song, mỗi instance đếm độc lập.
+- **Tài nguyên `localStorage` cho tệp đính kèm lớn khi offline:** `localStorage` thường giới hạn ~5 MiB trên mobile; nếu người dùng gửi liên tiếp nhiều thư có tệp đính kèm ~3 MB khi mất kết nối IMAP, các thư sau có thể phải giữ tạm trong RAM của tab (`persisted: false`) cho đến khi đồng bộ xong (nếu cần lưu offline nhiều thư đính kèm lớn hơn sau này có thể cân nhắc chuyển hàng đợi sang IndexedDB).
+- **Trình đọc thư không-attachment trong `multipart/mixed`:** `detachableParts` yêu cầu các phần sau phần hiển thị phải có `disposition === 'attachment'` để tránh bỏ sót nội dung inline; các thư có cấu trúc khác rơi về tải toàn bộ `source: true` (vẫn an toàn, chỉ chậm hơn với thư có tệp nhúng lớn).
