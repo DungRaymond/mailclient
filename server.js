@@ -25,6 +25,11 @@ const LOGIN_WINDOW = 15 * 60 * 1000;
 const LOGIN_LIMIT = 5;
 let imap = null;
 let imapConnect = null;
+const IMAP_ENDPOINTS = [
+  { port: 143, secure: false, doSTARTTLS: true },
+  { port: 993, secure: true },
+];
+let preferredImapPort = IMAP_ENDPOINTS[0].port;
 const revokedSessions = new Map();
 const SESSION_TTL = 8 * 60 * 60 * 1000;
 const secureCookie = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
@@ -34,6 +39,8 @@ let failedLogins = [];
 const PAGE_SIZE = 30;
 const IMAP_TIMEOUT = 20_000;
 const MAILBOX_LOCK_TIMEOUT = 8_000;
+const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
+const MAX_ATTACHMENT_COUNT = 10;
 const folderKey = folder => /^inbox$/i.test(folder) ? 'INBOX' : folder;
 const MAX_UID = 0xffffffff;
 const parseUid = value => {
@@ -137,12 +144,10 @@ function issueSession(req, res) {
 }
 function need() { if (!creds) throw new Error('Mailbox configuration unavailable'); return creds; }
 
-async function connectImap(c) {
+async function connectImap(c, endpoint) {
   const client = new ImapFlow({
     host: HOST,
-    port: 143,
-    secure: false,
-    doSTARTTLS: true,
+    ...endpoint,
     auth: { user: c.user, pass: c.pass },
     logger: false,
     // The app reads on demand; a shared connection does not need to enter IDLE.
@@ -151,7 +156,10 @@ async function connectImap(c) {
     socketTimeout: IMAP_TIMEOUT,
   });
   const discardIfCurrent = () => {
-    if (imap === client) imap = null;
+    if (imap === client) {
+      imap = null;
+      preferredImapPort = endpoint.port === 143 ? 993 : 143;
+    }
   };
   client.on('error', discardIfCurrent);
   client.on('close', discardIfCurrent);
@@ -173,12 +181,27 @@ function connectForCurrentCredentials() {
   const current = need();
   if (imap && imap.usable) return Promise.resolve(imap);
   if (imapConnect) return imapConnect;
-  const promise = connectImap(current).then(client => {
-    const previous = imap;
-    imap = client;
-    if (previous && previous !== client) closeImap(previous);
-    return client;
-  });
+  const promise = (async () => {
+    const endpoints = [
+      ...IMAP_ENDPOINTS.filter(endpoint => endpoint.port === preferredImapPort),
+      ...IMAP_ENDPOINTS.filter(endpoint => endpoint.port !== preferredImapPort),
+    ];
+    let lastError;
+    for (const endpoint of endpoints) {
+      try {
+        const client = await connectImap(current, endpoint);
+        preferredImapPort = endpoint.port;
+        const previous = imap;
+        imap = client;
+        if (previous && previous !== client) closeImap(previous);
+        return client;
+      } catch (error) {
+        lastError = error;
+        preferredImapPort = endpoint.port === 143 ? 993 : 143;
+      }
+    }
+    throw lastError;
+  })();
   imapConnect = promise;
   promise.then(() => {
     if (imapConnect === promise) imapConnect = null;
@@ -275,7 +298,7 @@ app.post('/api/login', express.json({ limit: '1kb' }), async (req, res) => {
   res.json({ ok: true, cacheId });
 });
 
-app.use('/api', requireSession, express.json({ limit: '2mb' }));
+app.use('/api', requireSession, express.json({ limit: '4.5mb' }));
 app.get('/api/session', (req, res) => res.json({ authenticated: true, cacheId }));
 app.post('/api/logout', (req, res) => {
   revokeSession(req.mailSession);
@@ -465,8 +488,38 @@ app.post('/api/delete', wrap(req => withImap(async c => {
 
 app.post('/api/send', wrap(async req => {
   const c = need();
+  const attachments = req.body.attachments;
+  const mailAttachments = [];
+  if (attachments !== undefined) {
+    if (!Array.isArray(attachments) || attachments.length > MAX_ATTACHMENT_COUNT) {
+      throw new Error('Danh sách tệp đính kèm không hợp lệ.');
+    }
+    let totalBytes = 0;
+    for (const attachment of attachments) {
+      if (!attachment || typeof attachment.filename !== 'string' ||
+          !attachment.filename.trim() || attachment.filename.length > 255 ||
+          /[\r\n\0]/.test(attachment.filename) || typeof attachment.content !== 'string' ||
+          !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(attachment.content)) {
+        throw new Error('Tệp đính kèm không hợp lệ.');
+      }
+      const padding = attachment.content.endsWith('==') ? 2 : attachment.content.endsWith('=') ? 1 : 0;
+      const size = Math.floor(attachment.content.length * 3 / 4) - padding;
+      totalBytes += size;
+      if (totalBytes > MAX_ATTACHMENT_BYTES) {
+        throw new Error('Tổng dung lượng tệp đính kèm tối đa là 3 MB.');
+      }
+      const filename = attachment.filename.split(/[\\/]/).pop().trim();
+      if (!filename) throw new Error('Tên tệp đính kèm không hợp lệ.');
+      const file = { filename, content: Buffer.from(attachment.content, 'base64') };
+      if (typeof attachment.contentType === 'string' &&
+          /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(attachment.contentType)) {
+        file.contentType = attachment.contentType;
+      }
+      mailAttachments.push(file);
+    }
+  }
   const info = await nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'windows' })
-    .sendMail({ from: c.user, to: req.body.to, subject: req.body.subject, text: req.body.body });
+    .sendMail({ from: c.user, to: req.body.to, subject: req.body.subject, text: req.body.body, attachments: mailAttachments });
   const message = { raw: info.message, envelope: info.envelope };
   const t = nodemailer.createTransport({ host: HOST, port: 465, secure: true, auth: { user: c.user, pass: c.pass } });
   await t.sendMail({ raw: message.raw, envelope: message.envelope });

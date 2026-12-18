@@ -14,7 +14,7 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
 #list{background:var(--paper);border-right:1px solid var(--line);overflow:auto;min-width:0}.list-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:20px 16px 12px;position:sticky;top:0;background:var(--paper);z-index:1}.list-head h2{font-size:17px;margin:0}.count{color:var(--muted);font-size:12px}.menu,.drawer-close{display:none}.list-body{min-height:calc(100% - 65px)}.it{padding:14px 16px;border-top:1px solid var(--line);cursor:pointer;min-height:78px}.it:hover,.it.on{background:var(--mist)}.it .a{display:flex;justify-content:space-between;gap:8px;font-size:14px}.it .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.it.new .n,.it.new .s{font-weight:700}.it .s{font-size:14px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px}.meta{color:var(--muted);font-size:14px;line-height:1.65}.date{font-size:12px;white-space:nowrap}
 #read{padding:28px clamp(20px,4vw,56px);overflow:auto;display:flex;flex-direction:column;gap:14px;min-width:0}.read-top{display:flex;gap:8px;align-items:center;min-height:40px}.read-title{font-size:clamp(22px,3vw,30px);overflow-wrap:anywhere}.read-actions{display:flex;gap:8px;margin-left:auto}.read-empty{margin:auto;text-align:center;color:var(--muted)}#read iframe{flex:1;min-height:360px;border:1px solid var(--line);border-radius:10px;background:#fff;width:100%}
 .attachments{min-width:0}.attachments summary{color:var(--moss2);cursor:pointer;font-weight:600;line-height:1.65;min-height:32px;padding:4px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.attachment-list{max-height:7rem;overflow:auto;overflow-wrap:anywhere;word-break:break-word;margin:4px 0 0;padding:4px 8px 4px 28px;border-left:2px solid var(--line)}.attachment-list li{overflow-wrap:anywhere;word-break:break-word}
-#dlg{border:0;border-radius:15px;width:560px;max-width:94vw;padding:25px;box-shadow:var(--shadow)}#dlg::backdrop{background:#15241b66;backdrop-filter:blur(2px)}#dlg form{display:grid;gap:12px}.modal-title{font-size:23px}.dialog-actions{display:flex;gap:8px;justify-content:flex-end}.mobile-only{display:none}
+#dlg{border:0;border-radius:15px;width:560px;max-width:94vw;padding:25px;box-shadow:var(--shadow)}#dlg::backdrop{background:#15241b66;backdrop-filter:blur(2px)}#dlg form{display:grid;gap:12px}.modal-title{font-size:23px}.dialog-actions{display:flex;gap:8px;justify-content:flex-end}.mobile-only{display:none}.file-picker{font-size:14px}.file-picker input{margin-top:6px;padding:8px}.compose-file-list{display:grid;gap:6px;list-style:none;margin:0;padding:0}.compose-file-list:empty{display:none}.compose-file-list li{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px;background:var(--mist);border-radius:7px;font-size:13px}.compose-file-name{min-width:0;overflow-wrap:anywhere}.compose-file-remove{flex:none;border:0;background:transparent;color:var(--err);font:inherit;cursor:pointer}
 #side{overflow:auto}
 #side .err{color:#ffd8cf}
 #side .btn.ghost{color:inherit}
@@ -53,10 +53,12 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
   #list{grid-column:1;border:0}
   .list-head{padding-top:14px}
   .menu{display:inline-flex;align-items:center;padding:0 11px;min-height:40px}
-  #read{padding:18px 16px}
-  #read iframe{min-height:300px}
+  #app{height:100dvh}
+  #read{padding:max(8px,env(safe-area-inset-top)) 10px max(8px,env(safe-area-inset-bottom));gap:8px;min-height:0}
+  #read iframe{min-height:0;border:0;border-radius:0;flex:1}
   .read-top{flex-wrap:wrap}
 }
+@media(max-width:600px) and (max-height:520px){#read .read-top{min-height:34px}#read .read-top .btn{min-height:34px}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 </style>
 </head>
@@ -84,7 +86,7 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
  </section>
 <section id="read" aria-live="polite"><div class="read-top"><button class="btn ghost mobile-only" id="back">← Danh sách</button><div class="read-actions"><button class="btn" id="rp" disabled>Trả lời</button><button class="btn ghost" id="dl" disabled>Xóa</button></div></div><div class="read-empty"><h2>Chào mừng bạn</h2><p>Chọn một thư để đọc.</p></div></section>
 </main>
-<dialog id="dlg"><form id="cf"><h1 class="modal-title">Thư mới</h1><label>Đến<input id="to" type="email" placeholder="email@example.com" required></label><label>Tiêu đề<input id="su" placeholder="Tiêu đề"></label><label>Nội dung<textarea id="bo" rows="10" placeholder="Viết nội dung thư…"></textarea></label><div class="err" id="ce" role="alert"></div><div class="dialog-actions"><button type="button" class="btn ghost" id="cc">Hủy</button><button class="btn" id="send-btn">Gửi thư</button></div></form></dialog>
+<dialog id="dlg"><form id="cf"><h1 class="modal-title">Thư mới</h1><label>Đến<input id="to" type="email" placeholder="email@example.com" required></label><label>Tiêu đề<input id="su" placeholder="Tiêu đề"></label><label>Nội dung<textarea id="bo" rows="10" placeholder="Viết nội dung thư…"></textarea></label><label class="file-picker">Tệp đính kèm<input id="compose-files" type="file" multiple></label><ul id="compose-file-list" class="compose-file-list" aria-live="polite"></ul><div class="err" id="ce" role="alert"></div><div class="dialog-actions"><button type="button" class="btn ghost" id="cc">Hủy</button><button class="btn" id="send-btn">Gửi thư</button></div></form></dialog>
 <script>
 const $ = selector => document.querySelector(selector);
 const esc = value => String(value ?? '').replace(/[&<>"]/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[character]));
@@ -103,6 +105,7 @@ let listAbort = null;
 let messageAbort = null;
 let deletingMessage = null;
 let sendPending = false;
+let composeFiles = [];
 let authGeneration = 0;
 let foldersRequest = 0;
 let activeList = null;
@@ -116,6 +119,8 @@ const deviceMaxAge = 7 * 24 * 60 * 60_000;
 const cachedMessageLimit = 300;
 const listCacheKey = name => `list:${name}`;
 const messageTimeout = 30_000;
+const composeFileLimit = 3 * 1024 * 1024;
+const composeFileCountLimit = 10;
 
 function restoreDeviceCache(cacheId) {
   if (typeof cacheId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(cacheId)) return;
@@ -207,6 +212,8 @@ function expireLogin(message = '') {
   deviceEntries.clear();
   resetReader();
   $('#cf').reset();
+  composeFiles = [];
+  renderComposeFiles();
   $('#ce').textContent = '';
   $('#notice').textContent = '';
   $('#notice').style.display = 'none';
@@ -532,13 +539,25 @@ async function openMessage(selectedUid) {
     const attachmentBlock = message.attachments.length
       ? `<details class="attachments"><summary>Đính kèm (${message.attachments.length})</summary><ul class="attachment-list">${attachmentNames}</ul></details>`
       : '';
-    $('#read').insertAdjacentHTML('beforeend',
-      `<h1 class="read-title">${esc(message.subject)}</h1><div class="meta">Từ: ${esc(message.from)}<br>Đến: ${esc(message.to)}<br>${fmt(message.date)}${attachmentBlock}</div>${imageHint}<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>`);
+    $('#read').insertAdjacentHTML('beforeend', '<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>');
     $('#read iframe').srcdoc = `<!doctype html><html lang="vi"><head><meta charset="utf-8">
       <meta name="referrer" content="no-referrer">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-      <style>body{font-family:sans-serif;margin:16px;color:#15241b;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style>
-      </head><body>${body}</body></html>`;
+      <style>
+        *{box-sizing:border-box}body{font-family:system-ui,sans-serif;margin:0;color:#15241b;overflow-wrap:anywhere}
+        .mail-info{padding:20px 24px 14px;border-bottom:1px solid #d7e1da}
+        .mail-info h1{font-family:Georgia,serif;font-size:clamp(22px,4vw,30px);font-weight:500;margin:0 0 12px}
+        .mail-meta{color:#607067;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+        .mail-meta b{color:#35473c}
+        .attachments{margin-top:8px}.attachments summary{color:#2d6549;cursor:pointer;font-weight:600}
+        .attachment-list{padding-left:22px;overflow-wrap:anywhere}
+        .message-body{padding:20px 24px 36px;overflow-wrap:anywhere;word-break:break-word}
+        .message-body img{max-width:100%;height:auto}
+        @media(max-width:600px){.mail-info{padding:14px 15px 10px}.mail-info h1{margin-bottom:8px}.mail-meta{font-size:13px}.message-body{padding:16px 15px 28px}}
+      </style>
+      </head><body><header class="mail-info"><h1>${esc(message.subject || '(Không có tiêu đề)')}</h1>
+      <div class="mail-meta"><div><b>Từ:</b> ${esc(message.from)}</div><div><b>Đến:</b> ${esc(message.to)}</div><div>${esc(fmt(message.date))}</div>${attachmentBlock}</div>
+      ${imageHint}</header><main class="message-body">${body}</main></body></html>`;
     $('#rp').disabled = false;
     $('#dl').disabled = Boolean(deletingMessage);
   } catch (error) {
@@ -608,6 +627,9 @@ async function deleteCurrent() {
 
 function compose(to = '', subject = '') {
   if (sendPending) return;
+  composeFiles = [];
+  $('#compose-files').value = '';
+  renderComposeFiles();
   $('#to').value = to;
   $('#su').value = subject;
   $('#bo').value = '';
@@ -615,6 +637,63 @@ function compose(to = '', subject = '') {
   $('#dlg').showModal();
   $('#to').focus();
 }
+
+function renderComposeFiles() {
+  const list = $('#compose-file-list');
+  list.replaceChildren();
+  composeFiles.forEach((file, index) => {
+    const item = document.createElement('li');
+    const name = document.createElement('span');
+    name.className = 'compose-file-name';
+    name.textContent = `${file.name} (${Math.ceil(file.size / 1024)} KB)`;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'compose-file-remove';
+    remove.textContent = 'Bỏ';
+    remove.setAttribute('aria-label', `Bỏ tệp ${file.name}`);
+    remove.disabled = sendPending;
+    remove.onclick = () => {
+      if (sendPending) return;
+      composeFiles.splice(index, 1);
+      renderComposeFiles();
+      $('#ce').textContent = '';
+    };
+    item.append(name, remove);
+    list.append(item);
+  });
+  $('#compose-files').disabled = sendPending;
+}
+
+function fileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const separator = result.indexOf(',');
+      if (separator < 0) return reject(new Error('Không đọc được tệp đính kèm.'));
+      resolve({ filename: file.name, content: result.slice(separator + 1), contentType: file.type });
+    };
+    reader.onerror = () => reject(new Error(`Không đọc được tệp ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
+}
+
+$('#compose-files').onchange = () => {
+  const selected = Array.from($('#compose-files').files || []);
+  $('#compose-files').value = '';
+  if (composeFiles.length + selected.length > composeFileCountLimit) {
+    $('#ce').textContent = `Chỉ có thể đính kèm tối đa ${composeFileCountLimit} tệp.`;
+    return;
+  }
+  const total = [...composeFiles, ...selected].reduce((sum, file) => sum + file.size, 0);
+  if (total > composeFileLimit) {
+    $('#ce').textContent = 'Tổng dung lượng tệp đính kèm tối đa là 3 MB.';
+    return;
+  }
+  composeFiles.push(...selected);
+  $('#ce').textContent = '';
+  renderComposeFiles();
+};
 
 $('#lf').onsubmit = async event => {
   event.preventDefault();
@@ -735,11 +814,15 @@ $('#cf').onsubmit = async event => {
   const generation = authGeneration;
   setBusy($('#send-btn'), true);
   setBusy($('#cc'), true);
+  renderComposeFiles();
   $('#ce').textContent = '';
   try {
-    const result = await api('send', {to:$('#to').value.trim(), subject:$('#su').value, body:$('#bo').value});
+    const attachments = await Promise.all(composeFiles.map(fileAsBase64));
+    const result = await api('send', {to:$('#to').value.trim(), subject:$('#su').value, body:$('#bo').value, attachments});
     if (generation !== authGeneration) return;
     $('#dlg').close();
+    composeFiles = [];
+    renderComposeFiles();
     const sentFolder = result.sentFolder;
     if (sentFolder) forgetEntry(listCacheKey(sentFolder));
     if (result.saved === false) {
@@ -757,6 +840,7 @@ $('#cf').onsubmit = async event => {
       sendPending = false;
       setBusy($('#send-btn'), false);
       setBusy($('#cc'), false);
+      renderComposeFiles();
     }
   }
 };
