@@ -16,6 +16,7 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
 .attachments{min-width:0}.attachments summary{color:var(--moss2);cursor:pointer;font-weight:600;line-height:1.65;min-height:32px;padding:4px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.attachment-list{max-height:7rem;overflow:auto;overflow-wrap:anywhere;word-break:break-word;margin:4px 0 0;padding:4px 8px 4px 28px;border-left:2px solid var(--line)}.attachment-list li{overflow-wrap:anywhere;word-break:break-word}
 #dlg{border:0;border-radius:15px;width:560px;max-width:94vw;padding:25px;box-shadow:var(--shadow)}#dlg::backdrop{background:#15241b66;backdrop-filter:blur(2px)}#dlg form{display:grid;gap:12px}.modal-title{font-size:23px}.dialog-actions{display:flex;gap:8px;justify-content:flex-end}.mobile-only{display:none}.file-picker{font-size:14px}.file-picker input{margin-top:6px;padding:8px}.compose-file-list{display:grid;gap:6px;list-style:none;margin:0;padding:0}.compose-file-list:empty{display:none}.compose-file-list li{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px;background:var(--mist);border-radius:7px;font-size:13px}.compose-file-name{min-width:0;overflow-wrap:anywhere}.compose-file-remove{flex:none;border:0;background:transparent;color:var(--err);font:inherit;cursor:pointer}
 #side{overflow:auto}
+#side #logout{margin-top:auto}
 #side .err{color:#ffd8cf}
 #side .btn.ghost{color:inherit}
  .list-tools{display:flex;align-items:center;gap:8px;white-space:nowrap}
@@ -33,6 +34,11 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
  .list-footer #list-status:empty{margin:0}
  .list-body{min-height:0}
 #refresh-list{padding:0 10px}
+.notice-body{display:grid;gap:8px}
+.notice-actions{display:flex;flex-wrap:wrap;gap:8px}
+.notice-btn{min-height:34px;padding:0 12px;border:1px solid #d2b25c;border-radius:8px;background:#fff;color:#684b00;font-weight:600;cursor:pointer}
+.notice-btn:hover{background:#fdf7e3}
+.notice-btn:disabled{opacity:.55;cursor:wait}
 @media(max-width:900px){
   #app{grid-template-columns:220px minmax(0,1fr)}
   #list{grid-column:2}
@@ -68,7 +74,7 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
 <div class="err" id="le" role="alert" aria-live="polite"></div><button class="btn" id="login-btn" disabled>Đăng nhập</button></form></div>
  <main id="app">
  <div id="notice" role="status" aria-live="polite" style="display:none;position:fixed;z-index:10;left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(560px,calc(100vw - 32px));padding:14px 18px;background:#fff4d6;color:#684b00;border:1px solid #e7d08b;border-radius:10px;box-shadow:0 8px 28px #15241b33"></div>
- <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><button class="btn ghost" id="logout">Đăng xuất</button><div class="folder-list" id="fl"></div><button class="btn ghost" id="clear-device-cache" type="button">Xóa bộ nhớ đệm trên máy</button></nav>
+ <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><div class="folder-list" id="fl"></div><button class="btn ghost" id="clear-device-cache" type="button">Xóa bộ nhớ đệm trên máy</button><button class="btn ghost" id="logout">Đăng xuất</button></nav>
  <section id="list" aria-label="Danh sách thư">
   <header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><div class="list-tools"><span class="count" id="list-count"></span><button class="btn ghost" id="refresh-list" type="button" aria-label="Làm mới" title="Làm mới">↻</button></div></header>
   <details class="date-filter" id="date-filter">
@@ -121,6 +127,15 @@ const listCacheKey = name => `list:${name}`;
 const messageTimeout = 30_000;
 const composeFileLimit = 3 * 1024 * 1024;
 const composeFileCountLimit = 10;
+const pendingSentPrefix = 'gaia-mail:pending-sent:v1:';
+const pendingRetryDelays = [5_000, 10_000, 20_000, 30_000, 60_000, 120_000];
+let currentCacheId = '';
+let pendingSentKey = '';
+let pendingSent = [];
+let pendingRetryTimer = null;
+let pendingFlushInFlight = false;
+let transientNotice = '';
+let transientNoticeTimer = null;
 
 function restoreDeviceCache(cacheId) {
   if (typeof cacheId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(cacheId)) return;
@@ -158,6 +173,374 @@ function forgetEntry(key) {
   if (deviceEntries.delete(key)) persistDeviceEntries();
 }
 
+function isValidPendingItem(item) {
+  return Boolean(
+    item && typeof item === 'object' &&
+    typeof item.messageId === 'string' && item.messageId &&
+    typeof item.date === 'string' && item.date &&
+    typeof item.proof === 'string' && item.proof &&
+    typeof item.to === 'string' && item.to &&
+    typeof item.subject === 'string' &&
+    typeof item.body === 'string' &&
+    Array.isArray(item.attachments)
+  );
+}
+
+function serializePendingItem(item) {
+  return {
+    messageId: item.messageId,
+    date: item.date,
+    proof: item.proof,
+    to: item.to,
+    subject: item.subject,
+    body: item.body,
+    attachments: item.attachments,
+    reason: item.reason || '',
+    attempts: Number(item.attempts) || 0,
+    createdAt: Number(item.createdAt) || Date.now(),
+    blocked: Boolean(item.blocked),
+  };
+}
+
+function readPendingSentFromStorage(key) {
+  if (!key) return [];
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key));
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const list = [];
+    for (const entry of parsed) {
+      if (!isValidPendingItem(entry) || seen.has(entry.messageId)) continue;
+      seen.add(entry.messageId);
+      list.push({ ...serializePendingItem(entry), persisted: true });
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+function countStoredPendingSent() {
+  let total = 0;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(pendingSentPrefix)) {
+        total += readPendingSentFromStorage(key).length;
+      }
+    }
+  } catch { /* storage may be unavailable */ }
+  return total;
+}
+
+function clearMetadataCacheForQuota(activeKey) {
+  cacheRevision++;
+  deviceEntries.clear();
+  try {
+    if (activeKey) localStorage.removeItem(activeKey);
+    if (deviceStorageKey && deviceStorageKey !== activeKey) localStorage.removeItem(deviceStorageKey);
+  } catch { /* storage may be unavailable */ }
+}
+
+function writePendingItemsToKey(key, items, metadataKey) {
+  if (!key) {
+    for (const item of items) item.persisted = false;
+    return false;
+  }
+  if (!items.length) {
+    try { localStorage.removeItem(key); } catch { /* ignore */ }
+    return true;
+  }
+  const serialized = items.map(serializePendingItem);
+  try {
+    localStorage.setItem(key, JSON.stringify(serialized));
+    for (const item of items) item.persisted = true;
+    return true;
+  } catch {
+    clearMetadataCacheForQuota(metadataKey);
+    try {
+      localStorage.setItem(key, JSON.stringify(serialized));
+      for (const item of items) item.persisted = true;
+      return true;
+    } catch {
+      // Keep previously persisted items safe if a huge new item overflows quota.
+      const ordered = [...items.filter(item => item.persisted), ...items.filter(item => !item.persisted)];
+      const kept = [];
+      for (const item of ordered) {
+        const candidate = [...kept, serializePendingItem(item)];
+        try {
+          localStorage.setItem(key, JSON.stringify(candidate));
+          kept.push(serializePendingItem(item));
+          item.persisted = true;
+        } catch {
+          item.persisted = false;
+        }
+      }
+      return false;
+    }
+  }
+}
+
+function persistPendingSent() {
+  return writePendingItemsToKey(pendingSentKey, pendingSent, deviceStorageKey);
+}
+
+function restorePendingSent(cacheId) {
+  if (typeof cacheId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(cacheId)) {
+    currentCacheId = '';
+    pendingSentKey = '';
+    pendingSent = [];
+    return;
+  }
+  currentCacheId = cacheId;
+  pendingSentKey = pendingSentPrefix + cacheId;
+  pendingSent = readPendingSentFromStorage(pendingSentKey);
+}
+
+function clearPendingRetryTimer() {
+  if (pendingRetryTimer) {
+    clearTimeout(pendingRetryTimer);
+    pendingRetryTimer = null;
+  }
+}
+
+function showTransientNotice(message, durationMs = 5_000) {
+  if (transientNoticeTimer) {
+    clearTimeout(transientNoticeTimer);
+    transientNoticeTimer = null;
+  }
+  transientNotice = message || '';
+  if (transientNotice && durationMs > 0) {
+    transientNoticeTimer = setTimeout(() => {
+      transientNoticeTimer = null;
+      transientNotice = '';
+      renderNotice();
+    }, durationMs);
+  }
+  renderNotice();
+}
+
+function renderNotice() {
+  const notice = $('#notice');
+  notice.replaceChildren();
+  const wrapper = document.createElement('div');
+  wrapper.className = 'notice-body';
+
+  if (transientNotice) {
+    const line = document.createElement('div');
+    line.textContent = transientNotice;
+    wrapper.append(line);
+  }
+
+  if (pendingSent.length) {
+    const retryable = pendingSent.filter(item => !item.blocked);
+    const blockedCount = pendingSent.length - retryable.length;
+    const unpersistedCount = pendingSent.filter(item => !item.persisted).length;
+
+    if (retryable.length) {
+      const reasons = new Set(retryable.map(item => item.reason).filter(Boolean));
+      let text = `Còn ${retryable.length} thư đã gửi chưa lưu được vào Đã gửi — hệ thống sẽ tự động thử lưu lại cho đến khi xong. Không gửi lại thư này.`;
+      if (pendingFlushInFlight) text += ' (Đang thử lưu…)';
+      if (reasons.has('quota_exceeded')) text += ' Hộp thư có thể đang đầy dung lượng.';
+      if (reasons.has('sent_folder_not_found')) text += ' Chưa xác định được duy nhất một thư mục Đã gửi.';
+      if (reasons.has('message_too_large')) text += ' Có thư vượt giới hạn lưu của máy chủ IMAP.';
+      const line = document.createElement('div');
+      line.textContent = text;
+      wrapper.append(line);
+    }
+
+    if (unpersistedCount) {
+      const warn = document.createElement('div');
+      warn.textContent = 'Cảnh báo: Bộ nhớ trình duyệt đã đầy, một số bản sao chỉ đang giữ tạm trong tab này — hãy giữ tab mở cho đến khi lưu xong.';
+      wrapper.append(warn);
+    }
+
+    if (blockedCount) {
+      const blockedLine = document.createElement('div');
+      blockedLine.textContent = `Có ${blockedCount} bản sao không thể xác thực để tự đồng bộ lại.`;
+      wrapper.append(blockedLine);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'notice-actions';
+    if (retryable.length) {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'notice-btn';
+      retryBtn.textContent = 'Thử lưu ngay';
+      retryBtn.disabled = pendingFlushInFlight;
+      retryBtn.onclick = () => flushPendingSent(true);
+      actions.append(retryBtn);
+    }
+    if (blockedCount) {
+      const dropBtn = document.createElement('button');
+      dropBtn.type = 'button';
+      dropBtn.className = 'notice-btn';
+      dropBtn.textContent = 'Bỏ bản sao lỗi';
+      dropBtn.onclick = () => {
+        if (!window.confirm('Xóa các bản sao không thể xác thực khỏi trình duyệt này?')) return;
+        pendingSent = pendingSent.filter(item => !item.blocked);
+        persistPendingSent();
+        renderNotice();
+      };
+      actions.append(dropBtn);
+    }
+    if (actions.childNodes.length) wrapper.append(actions);
+  }
+
+  if (wrapper.childNodes.length) {
+    notice.append(wrapper);
+    notice.style.display = 'block';
+  } else {
+    notice.style.display = 'none';
+  }
+}
+
+function schedulePendingFlush(delayMs = pendingRetryDelays[0]) {
+  clearPendingRetryTimer();
+  if (!currentCacheId || !pendingSent.some(item => !item.blocked)) return;
+  pendingRetryTimer = setTimeout(() => {
+    pendingRetryTimer = null;
+    flushPendingSent(false);
+  }, delayMs);
+}
+
+function enqueuePendingSentForCache(cacheId, item) {
+  if (!isValidPendingItem(item)) return;
+  if (cacheId && cacheId === currentCacheId && pendingSentKey) {
+    const existingIndex = pendingSent.findIndex(entry => entry.messageId === item.messageId);
+    if (existingIndex >= 0) pendingSent[existingIndex] = { ...pendingSent[existingIndex], ...item };
+    else pendingSent.push(item);
+    persistPendingSent();
+    renderNotice();
+    schedulePendingFlush(pendingRetryDelays[0]);
+    return;
+  }
+  if (typeof cacheId === 'string' && /^[A-Za-z0-9_-]+$/.test(cacheId)) {
+    const key = pendingSentPrefix + cacheId;
+    const list = readPendingSentFromStorage(key);
+    if (!list.some(entry => entry.messageId === item.messageId)) {
+      list.push(item);
+      writePendingItemsToKey(key, list, `gaia-mail:metadata:v1:${cacheId}`);
+    }
+  }
+}
+
+function mergePendingFromStorage() {
+  if (!pendingSentKey) return;
+  const stored = readPendingSentFromStorage(pendingSentKey);
+  const storedIds = new Set(stored.map(item => item.messageId));
+  const localOnly = pendingSent.filter(item => !item.persisted && !storedIds.has(item.messageId));
+  pendingSent = [...stored, ...localOnly];
+  renderNotice();
+  if (pendingSent.some(item => !item.blocked)) {
+    if (!pendingFlushInFlight && !pendingRetryTimer) schedulePendingFlush(pendingRetryDelays[0]);
+  } else {
+    clearPendingRetryTimer();
+  }
+}
+
+async function flushPendingSent(manual = false) {
+  if (!currentCacheId || pendingFlushInFlight || !pendingSent.some(item => !item.blocked)) return;
+  if (sendPending) {
+    schedulePendingFlush(3_000);
+    return;
+  }
+  if (!manual && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    schedulePendingFlush(pendingRetryDelays[0]);
+    return;
+  }
+
+  const runPass = async () => {
+    if (!currentCacheId || pendingFlushInFlight || !pendingSent.some(item => !item.blocked)) return;
+    pendingFlushInFlight = true;
+    clearPendingRetryTimer();
+    renderNotice();
+    const generation = authGeneration;
+    let savedAny = false;
+    let nextDelay = null;
+    try {
+      const queueSnapshot = pendingSent.filter(item => !item.blocked);
+      for (const target of queueSnapshot) {
+        if (generation !== authGeneration) return;
+        const currentItem = pendingSent.find(entry => entry.messageId === target.messageId && !entry.blocked);
+        if (!currentItem) continue;
+        try {
+          const result = await api('save-sent', {
+            messageId: currentItem.messageId,
+            date: currentItem.date,
+            proof: currentItem.proof,
+            to: currentItem.to,
+            subject: currentItem.subject,
+            body: currentItem.body,
+            attachments: currentItem.attachments,
+          });
+          if (generation !== authGeneration) return;
+          if (result.saved) {
+            pendingSent = pendingSent.filter(entry => entry.messageId !== currentItem.messageId);
+            persistPendingSent();
+            savedAny = true;
+            if (result.sentFolder) {
+              forgetEntry(listCacheKey(result.sentFolder));
+              if (folder === result.sentFolder) load(true);
+            }
+          } else {
+            currentItem.attempts = (Number(currentItem.attempts) || 0) + 1;
+            currentItem.reason = result.reason || 'imap_error';
+            persistPendingSent();
+            const delay = pendingRetryDelays[Math.min(currentItem.attempts - 1, pendingRetryDelays.length - 1)];
+            nextDelay = nextDelay == null ? delay : Math.min(nextDelay, delay);
+            if (currentItem.reason === 'message_too_large') continue;
+            break;
+          }
+        } catch (error) {
+          if (generation !== authGeneration || error.status === 401) return;
+          if (error.status === 400 && error.code === 'INVALID_SENT_COPY') {
+            currentItem.blocked = true;
+            currentItem.reason = 'invalid_copy';
+            persistPendingSent();
+            continue;
+          }
+          currentItem.attempts = (Number(currentItem.attempts) || 0) + 1;
+          currentItem.reason = 'imap_error';
+          persistPendingSent();
+          const delay = pendingRetryDelays[Math.min(currentItem.attempts - 1, pendingRetryDelays.length - 1)];
+          nextDelay = nextDelay == null ? delay : Math.min(nextDelay, delay);
+          break;
+        }
+      }
+    } finally {
+      pendingFlushInFlight = false;
+      if (generation === authGeneration) {
+        if (savedAny && !pendingSent.length) {
+          showTransientNotice('Đã lưu bản sao thư đã gửi vào mục Đã gửi.', 5_000);
+        } else {
+          renderNotice();
+        }
+        if (pendingSent.some(item => !item.blocked)) {
+          schedulePendingFlush(nextDelay ?? pendingRetryDelays[0]);
+        }
+      }
+    }
+  };
+
+  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    try {
+      await navigator.locks.request(pendingSentKey, { ifAvailable: true }, async lock => {
+        if (!lock) {
+          schedulePendingFlush(5_000);
+          return;
+        }
+        await runPass();
+      });
+    } catch {
+      await runPass();
+    }
+  } else {
+    await runPass();
+  }
+}
+
 async function api(path, body, signal) {
   const requestGeneration = authGeneration;
   const init = {signal, credentials:'same-origin', cache:'no-store'};
@@ -169,12 +552,18 @@ async function api(path, body, signal) {
   const response = await fetch('/api/' + path, init);
   if (!response.ok) {
     let message = 'Yêu cầu không thành công';
-    try { message = (await response.json()).error || message; } catch {}
+    let code = '';
+    try {
+      const data = await response.json();
+      message = data.error || message;
+      code = data.code || '';
+    } catch {}
     if (response.status === 401 && path !== 'login' && path !== 'session' && requestGeneration === authGeneration) {
       expireLogin(message);
     }
     const error = new Error(message);
     error.status = response.status;
+    if (code) error.code = code;
     throw error;
   }
   return response.json();
@@ -186,6 +575,17 @@ function expireLogin(message = '') {
   messageRequest++;
   listAbort?.abort();
   messageAbort?.abort();
+  clearPendingRetryTimer();
+  if (transientNoticeTimer) {
+    clearTimeout(transientNoticeTimer);
+    transientNoticeTimer = null;
+  }
+  transientNotice = '';
+  const pendingCountOnDevice = pendingSent.filter(item => item.persisted).length || countStoredPendingSent();
+  currentCacheId = '';
+  pendingSentKey = '';
+  pendingSent = [];
+  pendingFlushInFlight = false;
   if ($('#dlg').open) $('#dlg').close();
   deletingMessage = null;
   sendPending = false;
@@ -215,11 +615,14 @@ function expireLogin(message = '') {
   composeFiles = [];
   renderComposeFiles();
   $('#ce').textContent = '';
-  $('#notice').textContent = '';
+  $('#notice').replaceChildren();
   $('#notice').style.display = 'none';
   $('#app').style.display = 'none';
   $('#login').style.display = 'grid';
-  $('#le').textContent = message;
+  const pendingReminder = pendingCountOnDevice
+    ? `Còn ${pendingCountOnDevice} thư đã gửi đang chờ lưu vào Đã gửi trên máy này. Hãy đăng nhập lại để tiếp tục đồng bộ.`
+    : '';
+  $('#le').textContent = [message, pendingReminder].filter(Boolean).join(' ');
   $('#pin').value = '';
   $('#pin').focus();
 }
@@ -227,10 +630,13 @@ function expireLogin(message = '') {
 function showMailbox({ cacheId } = {}) {
   authGeneration++;
   restoreDeviceCache(cacheId);
+  restorePendingSent(cacheId);
   $('#login').style.display = 'none';
   $('#app').style.display = 'grid';
+  renderNotice();
   folders();
   load();
+  if (pendingSent.some(item => !item.blocked)) flushPendingSent(false);
   focusListOrToggle();
 }
 
@@ -717,8 +1123,12 @@ $('#lf').onsubmit = async event => {
   try {
     const state = await api('session');
     if (state.authenticated) showMailbox(state);
-  } catch { /* show PIN form */ }
-  finally { setBusy($('#login-btn'), false); }
+  } catch {
+    const pendingCount = countStoredPendingSent();
+    if (pendingCount) {
+      $('#le').textContent = `Còn ${pendingCount} thư đã gửi đang chờ lưu vào Đã gửi trên máy này. Hãy đăng nhập lại để tiếp tục đồng bộ.`;
+    }
+  } finally { setBusy($('#login-btn'), false); }
 })();
 
 $('#folder-toggle').onclick = () => {
@@ -729,6 +1139,7 @@ $('#drawer-close').onclick = closeDrawer;
 $('#refresh-list').onclick = () => {
   folders(true);
   load(true);
+  if (pendingSent.some(item => !item.blocked)) flushPendingSent(false);
 };
 $('#date-filter-form').onsubmit = event => {
   event.preventDefault();
@@ -751,21 +1162,29 @@ $('#clear-device-cache').onclick = () => {
   deviceEntries.clear();
   try { if (deviceStorageKey) localStorage.removeItem(deviceStorageKey); }
   catch { /* storage is unavailable */ }
-  $('#notice').textContent = 'Đã xóa bộ nhớ đệm Gaia Mail trên trình duyệt này.';
-  $('#notice').style.display = 'block';
+  if (pendingSent.some(item => !item.persisted)) persistPendingSent();
+  showTransientNotice(
+    pendingSent.length
+      ? 'Đã xóa bộ nhớ đệm Gaia Mail trên trình duyệt này (giữ lại thư đã gửi đang chờ đồng bộ).'
+      : 'Đã xóa bộ nhớ đệm Gaia Mail trên trình duyệt này.',
+    5_000,
+  );
 };
 $('#logout').onclick = async () => {
   const button = $('#logout');
   const generation = authGeneration;
   if (button.disabled) return;
+  if (pendingSent.some(item => !item.persisted) &&
+      !window.confirm('Có thư đã gửi chưa lưu được vào bộ nhớ máy do đầy dung lượng. Đăng xuất lúc này sẽ làm mất bản sao đó. Bạn vẫn muốn đăng xuất?')) {
+    return;
+  }
   setBusy(button, true);
   try {
     await api('logout', {});
     if (generation === authGeneration) expireLogin();
   } catch {
     if (generation === authGeneration) {
-      $('#notice').textContent = 'Chưa đăng xuất được. Hãy thử lại.';
-      $('#notice').style.display = 'block';
+      showTransientNotice('Chưa đăng xuất được. Hãy thử lại.', 5_000);
     }
   } finally {
     setBusy(button, false);
@@ -818,18 +1237,32 @@ $('#cf').onsubmit = async event => {
   $('#ce').textContent = '';
   try {
     const attachments = await Promise.all(composeFiles.map(fileAsBase64));
-    const result = await api('send', {to:$('#to').value.trim(), subject:$('#su').value, body:$('#bo').value, attachments});
+    const targetCacheId = currentCacheId;
+    const payload = { to: $('#to').value.trim(), subject: $('#su').value, body: $('#bo').value, attachments };
+    const result = await api('send', payload);
+    if (result.saved === false && result.pendingCopy) {
+      enqueuePendingSentForCache(targetCacheId, {
+        ...payload,
+        ...result.pendingCopy,
+        reason: result.reason || 'imap_error',
+        attempts: 0,
+        createdAt: Date.now(),
+        blocked: false,
+      });
+    }
     if (generation !== authGeneration) return;
     $('#dlg').close();
+    $('#cf').reset();
     composeFiles = [];
     renderComposeFiles();
     const sentFolder = result.sentFolder;
     if (sentFolder) forgetEntry(listCacheKey(sentFolder));
     if (result.saved === false) {
-      $('#notice').textContent = 'Thư đã gửi nhưng chưa lưu được trong Đã gửi. Không gửi lại thư này.';
-      $('#notice').style.display = 'block';
+      if (!result.pendingCopy) {
+        showTransientNotice('Thư đã gửi nhưng chưa lưu được trong Đã gửi. Không gửi lại thư này.', 0);
+      }
     } else {
-      $('#notice').style.display = 'none';
+      renderNotice();
       if (sentFolder && folder === sentFolder) load(true);
     }
   } catch (error) {
@@ -844,5 +1277,20 @@ $('#cf').onsubmit = async event => {
     }
   }
 };
+window.addEventListener('online', () => {
+  if (currentCacheId) flushPendingSent(false);
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && currentCacheId) flushPendingSent(false);
+});
+window.addEventListener('storage', event => {
+  if (pendingSentKey && event.key === pendingSentKey) mergePendingFromStorage();
+});
+window.addEventListener('beforeunload', event => {
+  if (pendingSent.some(item => !item.persisted)) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
 </script>
 </body></html>

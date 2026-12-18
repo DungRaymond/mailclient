@@ -21,6 +21,11 @@ const sessionKey = creds && PIN_HASH ? crypto.scryptSync(
   JSON.stringify(['gaia-mail/session/v1', process.env.VERCEL_ENV || process.env.NODE_ENV || 'development', HOST, creds.user]),
   32,
 ) : null;
+const sentCopyKey = creds ? crypto.scryptSync(
+  creds.pass,
+  JSON.stringify(['gaia-mail/sent-copy/v1', process.env.VERCEL_ENV || process.env.NODE_ENV || 'development', HOST, creds.user]),
+  32,
+) : null;
 const LOGIN_WINDOW = 15 * 60 * 1000;
 const LOGIN_LIMIT = 5;
 let imap = null;
@@ -38,7 +43,23 @@ const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: secureCookie
 let failedLogins = [];
 const PAGE_SIZE = 30;
 const IMAP_TIMEOUT = 20_000;
+const IMAP_CONNECT_TIMEOUT = 10_000;
+const IMAP_FALLBACK_DELAY = 1_500;
+const RETRYABLE_IMAP_ERRORS = new Set([
+  'EConnectionClosed',
+  'NoConnection',
+  'ECONNRESET',
+  'EPIPE',
+  'ECONNABORTED',
+  'ETIMEOUT',
+  'ETIMEDOUT',
+]);
 const MAILBOX_LOCK_TIMEOUT = 8_000;
+const SAVE_SENT_INLINE_DEADLINE_MS = 6_000;
+const SAVE_SENT_INLINE_BUDGET_MS = 3_500;
+const SAVE_SENT_INLINE_RETRY_DELAY_MS = 800;
+const MESSAGE_ID_HOST = String(HOST || 'localhost').toLowerCase().replace(/[^a-z0-9.-]/g, '') || 'localhost';
+const MESSAGE_ID_PATTERN = /^<[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@[a-z0-9.-]+>$/i;
 const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
 const MAX_ATTACHMENT_COUNT = 10;
 const folderKey = folder => /^inbox$/i.test(folder) ? 'INBOX' : folder;
@@ -100,6 +121,9 @@ const wrap = fn => async (req, res) => {
     if (error.code === 'MESSAGE_NOT_FOUND') {
       return res.status(404).json({ error: 'Không tìm thấy thư.' });
     }
+    if (error.code === 'INVALID_SENT_COPY') {
+      return res.status(400).json({ error: 'Bản sao thư không hợp lệ.', code: 'INVALID_SENT_COPY' });
+    }
     if (['ETIMEOUT', 'ETIMEDOUT', 'CONNECT_TIMEOUT', 'GREETING_TIMEOUT', 'LockTimeout'].includes(error.code)) {
       return res.status(504).json({ error: 'Máy chủ thư phản hồi quá chậm. Hãy thử lại.' });
     }
@@ -144,7 +168,7 @@ function issueSession(req, res) {
 }
 function need() { if (!creds) throw new Error('Mailbox configuration unavailable'); return creds; }
 
-async function connectImap(c, endpoint) {
+function createImapClient(c, endpoint) {
   const client = new ImapFlow({
     host: HOST,
     ...endpoint,
@@ -152,56 +176,115 @@ async function connectImap(c, endpoint) {
     logger: false,
     // The app reads on demand; a shared connection does not need to enter IDLE.
     disableAutoIdle: true,
-    connectionTimeout: IMAP_TIMEOUT,
+    connectionTimeout: IMAP_CONNECT_TIMEOUT,
+    greetingTimeout: IMAP_CONNECT_TIMEOUT,
     socketTimeout: IMAP_TIMEOUT,
   });
   const discardIfCurrent = () => {
-    if (imap === client) {
-      imap = null;
-      preferredImapPort = endpoint.port === 143 ? 993 : 143;
-    }
+    if (imap === client) imap = null;
   };
   client.on('error', discardIfCurrent);
   client.on('close', discardIfCurrent);
-  try {
-    await client.connect();
-    if (!client.usable) throw new Error('Kết nối IMAP không sẵn sàng');
-    return client;
-  } catch (error) {
-    closeImap(client);
-    throw error;
-  }
+  return client;
 }
 function closeImap(client) {
   if (!client) return;
   if (client.usable) client.logout().catch(() => client.close());
   else client.close();
 }
+function discardImap(client) {
+  if (imap === client) imap = null;
+  closeImap(client);
+}
+function connectBestImap(current) {
+  const endpoints = [
+    ...IMAP_ENDPOINTS.filter(endpoint => endpoint.port === preferredImapPort),
+    ...IMAP_ENDPOINTS.filter(endpoint => endpoint.port !== preferredImapPort),
+  ];
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let startedCount = 0;
+    let failedCount = 0;
+    let lastError;
+    let fallbackTimer = null;
+    const activeClients = new Set();
+
+    const clearFallback = () => {
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+
+    const closeRemaining = winner => {
+      for (const other of activeClients) {
+        if (other !== winner) closeImap(other);
+      }
+      activeClients.clear();
+    };
+
+    const startAttempt = index => {
+      if (settled || index >= endpoints.length) return;
+      startedCount = Math.max(startedCount, index + 1);
+      const endpoint = endpoints[index];
+      const client = createImapClient(current, endpoint);
+      activeClients.add(client);
+
+      client.connect().then(() => {
+        if (!client.usable) throw new Error('Kết nối IMAP không sẵn sàng');
+        if (settled) {
+          activeClients.delete(client);
+          closeImap(client);
+          return;
+        }
+        settled = true;
+        clearFallback();
+        preferredImapPort = endpoint.port;
+        const previous = imap;
+        imap = client;
+        closeRemaining(client);
+        if (previous && previous !== client) closeImap(previous);
+        resolve(client);
+      }).catch(error => {
+        activeClients.delete(client);
+        closeImap(client);
+        if (settled) return;
+        if (!lastError || error?.authenticationFailed) lastError = error;
+        failedCount++;
+        if (error?.authenticationFailed) {
+          settled = true;
+          clearFallback();
+          closeRemaining(null);
+          reject(error);
+          return;
+        }
+        if (index === 0 && startedCount < endpoints.length) {
+          clearFallback();
+          startAttempt(1);
+          return;
+        }
+        if (failedCount >= endpoints.length) {
+          settled = true;
+          clearFallback();
+          reject(lastError);
+        }
+      });
+    };
+
+    startAttempt(0);
+    if (endpoints.length > 1) {
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        startAttempt(1);
+      }, IMAP_FALLBACK_DELAY);
+    }
+  });
+}
 function connectForCurrentCredentials() {
   const current = need();
   if (imap && imap.usable) return Promise.resolve(imap);
   if (imapConnect) return imapConnect;
-  const promise = (async () => {
-    const endpoints = [
-      ...IMAP_ENDPOINTS.filter(endpoint => endpoint.port === preferredImapPort),
-      ...IMAP_ENDPOINTS.filter(endpoint => endpoint.port !== preferredImapPort),
-    ];
-    let lastError;
-    for (const endpoint of endpoints) {
-      try {
-        const client = await connectImap(current, endpoint);
-        preferredImapPort = endpoint.port;
-        const previous = imap;
-        imap = client;
-        if (previous && previous !== client) closeImap(previous);
-        return client;
-      } catch (error) {
-        lastError = error;
-        preferredImapPort = endpoint.port === 143 ? 993 : 143;
-      }
-    }
-    throw lastError;
-  })();
+  const promise = connectBestImap(current);
   imapConnect = promise;
   promise.then(() => {
     if (imapConnect === promise) imapConnect = null;
@@ -210,8 +293,19 @@ function connectForCurrentCredentials() {
   });
   return promise;
 }
-async function withImap(fn) {
-  return fn(await connectForCurrentCredentials());
+function isStaleImapError(client, error) {
+  return !client?.usable || RETRYABLE_IMAP_ERRORS.has(error?.code);
+}
+async function withImap(fn, { retry = false } = {}) {
+  const reused = Boolean(imap && imap.usable);
+  const client = await connectForCurrentCredentials();
+  try {
+    return await fn(client);
+  } catch (error) {
+    if (!retry || !reused || !isStaleImapError(client, error)) throw error;
+    discardImap(client);
+    return fn(await connectForCurrentCredentials());
+  }
 }
 const fmtAddr = a => (a || []).map(x => `${x.name || ''} <${x.address || ''}>`).join(', ');
 
@@ -306,7 +400,7 @@ app.post('/api/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/folders', wrap(() => withImap(async client => (await client.list()).map(folder => folder.path))));
+app.get('/api/folders', wrap(() => withImap(async client => (await client.list()).map(folder => folder.path), { retry: true })));
 
 function parseCalendarDate(value) {
   if (typeof value !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(value) || value.startsWith('0000')) {
@@ -393,7 +487,7 @@ app.get('/api/list', wrap(req => {
     before,
     expectedValidity: req.query.uidValidity,
     dateCriteria: dateFrom || dateTo ? sentDateCriteria(dateFrom, dateTo) : null,
-  }));
+  }), { retry: true });
 }));
 
 function detachableParts(structure) {
@@ -473,7 +567,7 @@ app.get('/api/message', wrap(req => withImap(async c => {
     html, text: p.text || '',
     attachments: (p.attachments || []).map(a => a.filename || 'tệp').concat(content.attachments || []),
   };
-})));
+}, { retry: true })));
 
 app.post('/api/delete', wrap(req => withImap(async c => {
   const uid = parseUid(req.body?.uid);
@@ -486,9 +580,21 @@ app.post('/api/delete', wrap(req => withImap(async c => {
   } finally { lock.release(); }
 })));
 
-app.post('/api/send', wrap(async req => {
-  const c = need();
-  const attachments = req.body.attachments;
+function parseComposePayload(rawBody) {
+  const to = typeof rawBody?.to === 'string' ? rawBody.to.trim() : '';
+  if (!to || to.length > 1000 || /[\r\n\0]/.test(to)) {
+    throw new Error('Địa chỉ người nhận không hợp lệ.');
+  }
+  const subject = rawBody?.subject == null ? '' : rawBody.subject;
+  if (typeof subject !== 'string' || /[\r\n\0]/.test(subject)) {
+    throw new Error('Tiêu đề thư không hợp lệ.');
+  }
+  const body = rawBody?.body == null ? '' : rawBody.body;
+  if (typeof body !== 'string') {
+    throw new Error('Nội dung thư không hợp lệ.');
+  }
+  const attachments = rawBody?.attachments;
+  const canonicalAttachments = [];
   const mailAttachments = [];
   if (attachments !== undefined) {
     if (!Array.isArray(attachments) || attachments.length > MAX_ATTACHMENT_COUNT) {
@@ -511,27 +617,276 @@ app.post('/api/send', wrap(async req => {
       const filename = attachment.filename.split(/[\\/]/).pop().trim();
       if (!filename) throw new Error('Tên tệp đính kèm không hợp lệ.');
       const file = { filename, content: Buffer.from(attachment.content, 'base64') };
+      let contentType = '';
       if (typeof attachment.contentType === 'string' &&
           /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(attachment.contentType)) {
-        file.contentType = attachment.contentType;
+        contentType = attachment.contentType;
+        file.contentType = contentType;
       }
+      canonicalAttachments.push({ filename, content: attachment.content, contentType });
       mailAttachments.push(file);
     }
   }
+  return {
+    canonical: { to, subject, body, attachments: canonicalAttachments },
+    mailAttachments,
+  };
+}
+
+function createMessageId() {
+  return `<${crypto.randomUUID()}@${MESSAGE_ID_HOST}>`;
+}
+
+function signSentCopy({ messageId, date, to, subject, body, attachments }) {
+  if (!sentCopyKey) throw new Error('Mailbox configuration unavailable');
+  const hmac = crypto.createHmac('sha256', sentCopyKey);
+  hmac.update(JSON.stringify(['v1', messageId, date, to, subject, body]));
+  hmac.update('\0');
+  for (const file of attachments) {
+    hmac.update(JSON.stringify([file.filename, file.contentType || '']));
+    hmac.update('\0');
+    hmac.update(file.content);
+    hmac.update('\0');
+  }
+  return hmac.digest('base64url');
+}
+
+function verifySentCopy(record, proof) {
+  if (!sentCopyKey || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof)) {
+    return false;
+  }
+  const expected = signSentCopy(record);
+  return crypto.timingSafeEqual(Buffer.from(proof), Buffer.from(expected));
+}
+
+async function compileMimeMessage({ from, to, subject, body, mailAttachments, messageId, date }) {
   const info = await nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'windows' })
-    .sendMail({ from: c.user, to: req.body.to, subject: req.body.subject, text: req.body.body, attachments: mailAttachments });
-  const message = { raw: info.message, envelope: info.envelope };
+    .sendMail({
+      from,
+      to,
+      subject,
+      text: body,
+      attachments: mailAttachments,
+      messageId,
+      date: new Date(date),
+    });
+  return { raw: info.message, envelope: info.envelope };
+}
+
+function classifySaveError(error) {
+  const code = String(error?.serverResponseCode || error?.code || '').toUpperCase();
+  const text = String(error?.responseText || error?.message || '').toUpperCase();
+  if (code.includes('OVERQUOTA') || code.includes('QUOTA') || text.includes('OVERQUOTA')) {
+    return 'quota_exceeded';
+  }
+  if (code.includes('APPENDLIMIT') || code.includes('TOOBIG')) {
+    return 'message_too_large';
+  }
+  return 'imap_error';
+}
+
+async function attemptSaveToSent({ raw, messageId, date, checkExisting }) {
+  const reused = Boolean(imap && imap.usable);
+  let client = await connectForCurrentCredentials();
+  let folders;
+  try {
+    folders = await client.list();
+  } catch (error) {
+    if (!reused || !isStaleImapError(client, error)) throw error;
+    discardImap(client);
+    client = await connectForCurrentCredentials();
+    folders = await client.list();
+  }
+  const destination = sentFolderFromList(folders);
+  if (!destination) {
+    console.error('Sent folder not found when saving sent message:', {
+      folders: folders.map(f => ({ path: f.path, specialUse: f.specialUse, flags: [...(f.flags || [])] })),
+    });
+    return { saved: false, reason: 'sent_folder_not_found', retryable: false };
+  }
+  try {
+    const sentDate = new Date(date);
+    if (checkExisting) {
+      const lock = await client.getMailboxLock(destination, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+      try {
+        const existing = await client.search({ header: { 'message-id': messageId } }, { uid: true });
+        if (Array.isArray(existing) && existing.length > 0) {
+          return { saved: true, sentFolder: destination, alreadySaved: true };
+        }
+        const result = await client.append(destination, raw, ['\\Seen'], sentDate);
+        return result
+          ? { saved: true, sentFolder: destination }
+          : { saved: false, reason: 'imap_error', retryable: true };
+      } finally {
+        lock.release();
+      }
+    }
+    const result = await client.append(destination, raw, ['\\Seen'], sentDate);
+    return result
+      ? { saved: true, sentFolder: destination }
+      : { saved: false, reason: 'imap_error', retryable: true };
+  } catch (error) {
+    if (isStaleImapError(client, error)) discardImap(client);
+    throw error;
+  }
+}
+
+async function saveMessageToSent({
+  raw,
+  messageId,
+  date,
+  initialCheckExisting = false,
+  inlineRetry = false,
+  deadlineMs = 0,
+}) {
+  const startedAt = Date.now();
+  let deadlineHit = false;
+  let retryDelayTimer = null;
+  let deadlineTimer = null;
+
+  const clearRetryDelay = () => {
+    if (retryDelayTimer) {
+      clearTimeout(retryDelayTimer);
+      retryDelayTimer = null;
+    }
+  };
+
+  const run = async () => {
+    let checkExisting = initialCheckExisting;
+    const maxAttempts = inlineRetry ? 2 : 1;
+    let lastReason = 'imap_error';
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (deadlineHit) return { saved: false, reason: 'imap_timeout' };
+      try {
+        const outcome = await attemptSaveToSent({ raw, messageId, date, checkExisting });
+        if (outcome.saved) return outcome;
+        lastReason = outcome.reason || 'imap_error';
+        if (!outcome.retryable) return { saved: false, reason: lastReason };
+      } catch (error) {
+        lastReason = classifySaveError(error);
+        console.error('Failed to save sent message via IMAP:', {
+          attempt,
+          port: preferredImapPort,
+          reason: lastReason,
+          code: error?.code,
+          responseStatus: error?.responseStatus,
+          serverResponseCode: error?.serverResponseCode,
+          message: error?.message,
+        });
+      }
+      if (!inlineRetry || attempt > 0 || deadlineHit ||
+          lastReason === 'quota_exceeded' || lastReason === 'message_too_large' ||
+          Date.now() - startedAt >= SAVE_SENT_INLINE_BUDGET_MS) {
+        break;
+      }
+      checkExisting = true;
+      await new Promise(resolve => {
+        retryDelayTimer = setTimeout(() => {
+          retryDelayTimer = null;
+          resolve();
+        }, SAVE_SENT_INLINE_RETRY_DELAY_MS);
+      });
+    }
+    return { saved: false, reason: deadlineHit ? 'imap_timeout' : lastReason };
+  };
+
+  const runPromise = run().finally(() => {
+    clearRetryDelay();
+    if (deadlineTimer) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = null;
+    }
+  });
+  runPromise.catch(() => {});
+
+  if (!(deadlineMs > 0)) return runPromise;
+
+  const deadlinePromise = new Promise(resolve => {
+    deadlineTimer = setTimeout(() => {
+      deadlineTimer = null;
+      deadlineHit = true;
+      clearRetryDelay();
+      resolve({ saved: false, reason: 'imap_timeout' });
+    }, deadlineMs);
+  });
+
+  return Promise.race([runPromise, deadlinePromise]);
+}
+
+app.post('/api/send', wrap(async req => {
+  const c = need();
+  const { canonical, mailAttachments } = parseComposePayload(req.body);
+  const messageId = createMessageId();
+  const date = new Date().toISOString();
+  const message = await compileMimeMessage({
+    from: c.user,
+    ...canonical,
+    mailAttachments,
+    messageId,
+    date,
+  });
+  const proof = signSentCopy({ messageId, date, ...canonical });
   const t = nodemailer.createTransport({ host: HOST, port: 465, secure: true, auth: { user: c.user, pass: c.pass } });
   await t.sendMail({ raw: message.raw, envelope: message.envelope });
-  try {
-    const client = await connectForCurrentCredentials();
-    const destination = sentFolderFromList(await client.list());
-    if (!destination) return { ok: true, saved: false };
-    const result = await client.append(destination, message.raw, ['\\Seen']);
-    return { ok: true, saved: Boolean(result), sentFolder: destination };
-  } catch {
-    return { ok: true, saved: false };
+  const outcome = await saveMessageToSent({
+    raw: message.raw,
+    messageId,
+    date,
+    initialCheckExisting: false,
+    inlineRetry: true,
+    deadlineMs: SAVE_SENT_INLINE_DEADLINE_MS,
+  });
+  if (outcome.saved) {
+    return { ok: true, saved: true, sentFolder: outcome.sentFolder };
   }
+  return {
+    ok: true,
+    saved: false,
+    reason: outcome.reason || 'imap_error',
+    pendingCopy: { messageId, date, proof },
+  };
+}));
+
+app.post('/api/save-sent', wrap(async req => {
+  const c = need();
+  const { canonical, mailAttachments } = parseComposePayload(req.body);
+  const messageId = req.body?.messageId;
+  const date = req.body?.date;
+  const proof = req.body?.proof;
+  if (typeof messageId !== 'string' || messageId.length > 255 || !MESSAGE_ID_PATTERN.test(messageId) ||
+      typeof date !== 'string' || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString() !== date ||
+      !verifySentCopy({ messageId, date, ...canonical }, proof)) {
+    const error = new Error('Bản sao thư không hợp lệ.');
+    error.code = 'INVALID_SENT_COPY';
+    throw error;
+  }
+  const message = await compileMimeMessage({
+    from: c.user,
+    ...canonical,
+    mailAttachments,
+    messageId,
+    date,
+  });
+  const outcome = await saveMessageToSent({
+    raw: message.raw,
+    messageId,
+    date,
+    initialCheckExisting: true,
+    inlineRetry: false,
+  });
+  if (outcome.saved) {
+    return {
+      ok: true,
+      saved: true,
+      sentFolder: outcome.sentFolder,
+      ...(outcome.alreadySaved ? { alreadySaved: true } : {}),
+    };
+  }
+  return {
+    ok: true,
+    saved: false,
+    reason: outcome.reason || 'imap_error',
+  };
 }));
 
 app.use('/api', (error, req, res, next) => {
