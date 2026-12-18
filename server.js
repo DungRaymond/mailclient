@@ -140,8 +140,9 @@ function need() { if (!creds) throw new Error('Mailbox configuration unavailable
 async function connectImap(c) {
   const client = new ImapFlow({
     host: HOST,
-    port: 993,
-    secure: true,
+    port: 143,
+    secure: false,
+    doSTARTTLS: true,
     auth: { user: c.user, pass: c.pass },
     logger: false,
     // The app reads on demand; a shared connection does not need to enter IDLE.
