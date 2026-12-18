@@ -52,11 +52,17 @@
   - Sau khi gửi hoặc xóa thư, dùng `markEntryStale(key)` (đặt `savedAt = Date.now() - listMaxAge - 1`, **không** đặt `0` để tránh vượt `deviceMaxAge = 7 ngày` và bị `cachedEntry()` xóa mất). Nhờ đó UI hiển thị ngay danh sách cache rồi âm thầm làm mới ở nền.
   - Chỉ dùng `forgetEntry(key)` khi gặp lỗi mất đồng bộ `409` (`UIDVALIDITY` đổi) hoặc `404`.
   - `keepCachedOlder` giữ lại các trang thư cũ đã phân trang ngay cả khi `total` tăng lên do có thư mới ở đầu danh sách (`delta >= 0`).
-- **Cache nội dung thư đã mở:**
-  - Dùng `messageBodyCache` (LRU tối đa `20` thư trong RAM, key `${folder}\0${uidValidity}\0${uid}`) để mở lại thư tức thì mà không chiếm dung lượng `localStorage` của `pendingSent`.
+- **Cache nội dung thư 2 tầng (L1 RAM + L2 IndexedDB) & Tải trước (`prefetch`):**
+  - **L1:** `messageBodyCache` (LRU tối đa `30` thư trong RAM, key `${folder}\0${uidValidity}\0${uid}`).
+  - **L2:** IndexedDB `gaia-mail-bodies-v1` (tối đa `100` thư/tài khoản, TTL `deviceMaxAge = 7 ngày`), tách biệt hoàn toàn với `localStorage` để không tranh dung lượng của `pendingSent`.
+  - Sau khi `renderList()` xong `600` ms, `schedulePrefetch()` gọi `POST /api/prefetch` (1 lệnh IMAP duy nhất cho tối đa `5` thư đầu chưa có trong L1/L2, không tải thư khổng lồ nếu không tách được phần hiển thị, **không** gắn cờ `\Seen`).
+  - Khi người dùng mở thư trúng L1/L2 mà thư đó đang chưa đọc (`!previewRow.seen`), client mở ngay lập tức và gọi `POST /api/seen` ở nền để đánh dấu `\Seen`.
+  - `detachableParts` trong `server.js` tách các phần không phải `text/*` / `message/*` / `cid:` inline image (kể cả PDF/ảnh đính kèm có `disposition: 'inline'` không có `file.id`) để tránh tải lại `source: true`.
 - **Timeout tương thích iOS Safari:**
   - Mọi `AbortController` có timeout (`load`, `loadOlder`, `openMessage`) phải gắn cờ `timedOut = true` trước khi `abort()`, tránh việc iOS Safari ném `AbortError` làm mất thông báo lỗi và kẹt UI ở trạng thái `"Đang tải..."`.
-- **Hiển thị & Bảo mật nội dung:**
+- **Hiển thị & Giao diện E-Ink / Paper:**
+  - Giao diện sử dụng phong cách **E-Ink / Paper** đơn sắc độ tương phản cao (`--paper: #FDFBF7`, `--paper-alt: #F5F5F5`, `--ink: #1A1A1A`, `--ink-soft: #4A4A4A`, `--highlight: #FFFF00`), nền hạt giấy `opacity="0.025"`, font serif `Georgia, "Iowan Old Style", "Times New Roman", serif`, không animation/transition (`transition: none; animation: none`).
+  - Màu `#FFFF00` (`--highlight`) chỉ dùng làm nền/viền nhấn với chữ `#1A1A1A` (tương phản WCAG AA), không dùng làm màu chữ.
   - Trong thư mục `Đã gửi` (`isSentFolder`), hiển thị `Đến: <người nhận>` thay vì tên người gửi.
   - Nội dung HTML được lọc qua `sanitize-html` ở server và render trong `<iframe sandbox="allow-popups allow-popups-to-escape-sandbox">` với CSP `default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`.
   - Luôn bọc dữ liệu động bằng `esc()` khi nội suy HTML; với `#notice`, dựng DOM bằng `document.createElement` + `textContent` (không dùng `innerHTML`).

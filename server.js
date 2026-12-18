@@ -559,6 +559,9 @@ app.get('/api/list', wrap(req => {
   }), { retry: true });
 }));
 
+const PREFETCH_MAX_UIDS = 5;
+const PREFETCH_MAX_TOTAL_BYTES = 1_500_000;
+
 function detachableParts(structure) {
   if (structure?.type !== 'multipart/mixed' || !structure.childNodes || structure.childNodes.length < 2) return null;
   const [display, ...files] = structure.childNodes;
@@ -566,12 +569,12 @@ function detachableParts(structure) {
       !['text/plain', 'text/html', 'multipart/alternative', 'multipart/related'].includes(display.type) ||
       display.disposition === 'attachment' ||
       (display.size != null && display.size > maxDisplayPartBytes) ||
-      files.some(file => file.disposition !== 'attachment' || file.id ||
-        file.childNodes?.length || file.type?.startsWith('message/'))) return null;
+      files.some(file => file.id || file.childNodes?.length || file.type?.startsWith('message/') ||
+        (file.disposition !== 'attachment' && (typeof file.type !== 'string' || file.type.startsWith('text/'))))) return null;
   return { display, files };
 }
 
-async function readMessageContent(client, uid, message) {
+async function readMessageContent(client, uid, message, { allowFullFallback = true } = {}) {
   if (message.source && (message.source.length === message.size || message.source.length < messagePreviewBytes)) {
     return { source: message.source };
   }
@@ -599,37 +602,12 @@ async function readMessageContent(client, uid, message) {
       };
     }
   }
+  if (!allowFullFallback) return null;
   const full = await client.fetchOne(uid, { source: true }, { uid: true });
   return { source: full?.source };
 }
 
-app.get('/api/message', wrap(req => {
-  const folder = typeof req.query.folder === 'string' ? req.query.folder.trim() : '';
-  const uid = parseUid(req.query.uid);
-  if (!folder) throw new Error('Thư mục không hợp lệ');
-  if (!uid) throw new Error('UID không hợp lệ');
-  return withImap(async c => {
-    let content;
-    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
-  try {
-    checkUidValidity(c.mailbox, req.query.uidValidity);
-    const msg = await c.fetchOne(uid, {
-      source: { start: 0, maxLength: messagePreviewBytes },
-      size: true,
-      envelope: true,
-      bodyStructure: true,
-      flags: true,
-    }, { uid: true });
-    if (msg) content = await readMessageContent(c, uid, msg);
-    if (!content?.source) {
-      const error = new Error('Message not found');
-      error.code = 'MESSAGE_NOT_FOUND';
-      throw error;
-    }
-    if (!msg.flags?.has('\\Seen')) {
-      await c.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
-    }
-  } finally { lock.release(); }
+async function parseSanitizedMessage(content) {
   const p = await simpleParser(content.source);
   const html = p.html ? sanitizeHtml(p.html, mailHtmlOptions) : null;
   const envelope = content.envelope;
@@ -641,6 +619,108 @@ app.get('/api/message', wrap(req => {
     html, text: p.text || '',
     attachments: (p.attachments || []).map(a => a.filename || 'tệp').concat(content.attachments || []),
   };
+}
+
+app.get('/api/message', wrap(req => {
+  const folder = typeof req.query.folder === 'string' ? req.query.folder.trim() : '';
+  const uid = parseUid(req.query.uid);
+  if (!folder) throw new Error('Thư mục không hợp lệ');
+  if (!uid) throw new Error('UID không hợp lệ');
+  return withImap(async c => {
+    let content;
+    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+    try {
+      checkUidValidity(c.mailbox, req.query.uidValidity);
+      const msg = await c.fetchOne(uid, {
+        source: { start: 0, maxLength: messagePreviewBytes },
+        size: true,
+        envelope: true,
+        bodyStructure: true,
+        flags: true,
+      }, { uid: true });
+      if (msg) content = await readMessageContent(c, uid, msg);
+      if (!content?.source) {
+        const error = new Error('Message not found');
+        error.code = 'MESSAGE_NOT_FOUND';
+        throw error;
+      }
+      if (!msg.flags?.has('\\Seen')) {
+        await c.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+      }
+    } finally { lock.release(); }
+    return parseSanitizedMessage(content);
+  }, { retry: true });
+}));
+
+app.post('/api/prefetch', wrap(async req => {
+  const folder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : '';
+  if (!folder) throw new Error('Thư mục không hợp lệ');
+  const rawUids = req.body?.uids;
+  if (!Array.isArray(rawUids) || !rawUids.length || rawUids.length > PREFETCH_MAX_UIDS) {
+    throw new Error('Danh sách UID không hợp lệ');
+  }
+  const uids = [];
+  const seen = new Set();
+  for (const raw of rawUids) {
+    const uid = parseUid(raw);
+    if (!uid) throw new Error('UID không hợp lệ');
+    if (!seen.has(uid)) {
+      seen.add(uid);
+      uids.push(uid);
+    }
+  }
+  const rawItems = await withImap(async c => {
+    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+    try {
+      checkUidValidity(c.mailbox, req.body?.uidValidity);
+      const fetched = [];
+      for await (const msg of c.fetch(uids, {
+        uid: true,
+        source: { start: 0, maxLength: messagePreviewBytes },
+        size: true,
+        envelope: true,
+        bodyStructure: true,
+      }, { uid: true })) {
+        fetched.push(msg);
+      }
+      const items = [];
+      for (const msg of fetched) {
+        if (!Number.isSafeInteger(msg.uid)) continue;
+        const content = await readMessageContent(c, msg.uid, msg, { allowFullFallback: false });
+        if (content?.source) items.push({ uid: msg.uid, content });
+      }
+      return items;
+    } finally {
+      lock.release();
+    }
+  }, { retry: true });
+
+  const messages = {};
+  let totalBytes = 0;
+  for (const { uid, content } of rawItems) {
+    const parsed = await parseSanitizedMessage(content);
+    const size = (parsed.html?.length || 0) + (parsed.text?.length || 0);
+    if (Object.keys(messages).length > 0 && totalBytes + size > PREFETCH_MAX_TOTAL_BYTES) break;
+    totalBytes += size;
+    messages[String(uid)] = parsed;
+  }
+  return { messages };
+}));
+
+app.post('/api/seen', wrap(req => {
+  const folder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : '';
+  const uid = parseUid(req.body?.uid);
+  if (!folder) throw new Error('Thư mục không hợp lệ');
+  if (!uid) throw new Error('UID không hợp lệ');
+  return withImap(async c => {
+    const lock = await c.getMailboxLock(folderKey(folder), { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+    try {
+      checkUidValidity(c.mailbox, req.body?.uidValidity);
+      await c.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+      return { ok: true };
+    } finally {
+      lock.release();
+    }
   }, { retry: true });
 }));
 

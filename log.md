@@ -50,8 +50,16 @@
 
 ---
 
+### Tối ưu mở thư tức thì & Giao diện E-Ink / Paper (2026-12-18)
+- **Cache nội dung thư L2 trên IndexedDB (`gaia-mail-bodies-v1`):** Lưu tối đa `100` thư đã tải/prefetch theo tài khoản (TTL 7 ngày), tách biệt khỏi `localStorage` để không tranh dung lượng của hàng đợi `pendingSent`. Khi mở thư đã có trong L1 (RAM, tối đa `30` thư) hoặc L2 (IndexedDB), trình đọc hiển thị ngay lập tức mà không cần gọi lên Vercel.
+- **Tải trước theo lô ở nền (`POST /api/prefetch` & `POST /api/seen`):** Sau khi hiển thị danh sách thư `600` ms, client âm thầm tải trước tối đa `5` thư đầu chưa có trong cache bằng 1 lệnh IMAP `fetch` duy nhất (không gắn `\Seen`, không tải nguyên thư khổng lồ). Nếu mở thư chưa đọc từ cache, client gọi `POST /api/seen` ở nền.
+- **Mở rộng `detachableParts` & Skeleton tiêu đề tức thì:** Cho phép tách tệp đính kèm không phải `text/*`/`message/*`/`cid:` kể cả khi mang `disposition: 'inline'` (không có `file.id`), đồng thời hiển thị ngay tiêu đề/người gửi/ngày từ danh sách trong lúc chờ tải nội dung nếu chưa có trong cache.
+- **Giao diện E-Ink / Paper:** Chuyển toàn bộ giao diện chính và khung đọc `<iframe srcdoc>` sang phong cách giấy/E-Ink (`#FDFBF7`, `#F5F5F5`, `#1A1A1A`, `#4A4A4A`, `#FFFF00`), nền hạt giấy `0.025`, font serif `Georgia`, bỏ toàn bộ transition/animation và giữ nguyên bố cục, khả năng truy cập WCAG AA và `prefers-reduced-motion`.
+
+---
+
 ### Các điểm hạn chế đã biết (Backlog / Lưu ý)
 - **Hai mục "Thư rác" trên giao diện:** Nếu mail server có cả `Junk` và `spam`, `label` trong `index.html` hiện ánh xạ cả hai thành `'Thư rác'` (chức năng vẫn đúng theo đường dẫn thật `data-f`).
 - **Rate-limit & thu hồi session đa worker:** `failedLogins` và `revokedSessions` lưu trong RAM từng worker Vercel; nếu có nhiều instance chạy song song, mỗi instance đếm độc lập.
 - **Tài nguyên `localStorage` cho tệp đính kèm lớn khi offline:** `localStorage` thường giới hạn ~5 MiB trên mobile; nếu người dùng gửi liên tiếp nhiều thư có tệp đính kèm ~3 MB khi mất kết nối IMAP, các thư sau có thể phải giữ tạm trong RAM của tab (`persisted: false`) cho đến khi đồng bộ xong (nếu cần lưu offline nhiều thư đính kèm lớn hơn sau này có thể cân nhắc chuyển hàng đợi sang IndexedDB).
-- **Trình đọc thư không-attachment trong `multipart/mixed`:** `detachableParts` yêu cầu các phần sau phần hiển thị phải có `disposition === 'attachment'` để tránh bỏ sót nội dung inline; các thư có cấu trúc khác rơi về tải toàn bộ `source: true` (vẫn an toàn, chỉ chậm hơn với thư có tệp nhúng lớn).
+- **Trình đọc thư cấu trúc `multipart/mixed` đặc biệt:** `detachableParts` tách phần hiển thị đầu tiên khỏi các tệp đính kèm nhị phân (kể cả khi `disposition` là `inline` miễn không có `Content-ID` `file.id`), nhưng các phần `text/*` hoặc `message/*` hoặc cấu trúc lồng phức tạp hơn vẫn rơi về tải toàn bộ `source: true` để bảo toàn nội dung.

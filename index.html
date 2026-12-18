@@ -2,43 +2,102 @@
 <html lang="vi">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#173a2a"><title>Gaia Mail</title>
-<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,500;600&display=swap" rel="stylesheet">
+<meta name="theme-color" content="#FDFBF7"><title>Gaia Mail</title>
 <style>
-:root{--moss:#173a2a;--moss2:#2d6549;--sage:#9db9a8;--mist:#eef3ef;--paper:#fff;--ink:#15241b;--muted:#607067;--line:#d7e1da;--err:#b3361f;--shadow:0 12px 35px #173a2a14}
-*{box-sizing:border-box}html,body{height:100%;margin:0}body{font-family:"Be Vietnam Pro",system-ui,sans-serif;color:var(--ink);background:var(--mist)}
-button,input,textarea{font:inherit}.btn{min-height:40px;padding:0 16px;border:0;border-radius:9px;background:var(--moss);color:#fff;font-weight:600;cursor:pointer;transition:.15s ease}.btn:hover{background:var(--moss2);transform:translateY(-1px)}.btn.ghost{background:transparent;color:var(--moss2);border:1px solid var(--line)}.btn:disabled{opacity:.55;cursor:wait;transform:none}
-input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);color:var(--ink)}:focus-visible{outline:3px solid var(--sage);outline-offset:2px}
-#login{height:100%;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 80% 10%,#d7e5dc,transparent 45%),var(--mist)}#login form{width:390px;max-width:100%;display:grid;gap:14px;padding:34px;background:var(--paper);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}h1{font-family:Fraunces,Georgia,serif;font-weight:500;margin:0}.tagline{color:var(--muted);font-size:14px;margin:-5px 0 8px}.err{color:var(--err);font-size:14px;min-height:20px}
-#app{display:none;height:100%;grid-template-columns:230px 360px minmax(0,1fr);overflow:hidden}#side{background:var(--moss);color:#e5eee8;padding:22px 14px;display:flex;flex-direction:column;gap:10px}.logo{font-family:Fraunces,serif;font-size:25px;padding:0 10px 12px}.account{font-size:12px;color:#bcd1c3;padding:0 10px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#side #nw{width:100%;background:#fff;color:var(--moss);margin-bottom:6px}.folder-list{display:grid;gap:3px}#side button.f{text-align:left;background:none;border:0;color:inherit;padding:11px 12px;border-radius:9px;cursor:pointer;min-height:42px}#side button.f.on,#side button.f:hover{background:rgba(255,255,255,.14)}
-#list{background:var(--paper);border-right:1px solid var(--line);overflow:auto;min-width:0}.list-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:20px 16px 12px;position:sticky;top:0;background:var(--paper);z-index:1}.list-head h2{font-size:17px;margin:0}.count{color:var(--muted);font-size:12px}.menu,.drawer-close{display:none}.list-body{min-height:calc(100% - 65px)}.it{padding:14px 16px;border-top:1px solid var(--line);cursor:pointer;min-height:78px}.it:hover,.it.on{background:var(--mist)}.it .a{display:flex;justify-content:space-between;gap:8px;font-size:14px}.it .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.it.new .n,.it.new .s{font-weight:700}.it .s{font-size:14px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px}.meta{color:var(--muted);font-size:14px;line-height:1.65}.date{font-size:12px;white-space:nowrap}
-#read{padding:28px clamp(20px,4vw,56px);overflow:auto;display:flex;flex-direction:column;gap:14px;min-width:0}.read-top{display:flex;gap:8px;align-items:center;min-height:40px}.read-title{font-size:clamp(22px,3vw,30px);overflow-wrap:anywhere}.read-actions{display:flex;gap:8px;margin-left:auto}.read-empty{margin:auto;text-align:center;color:var(--muted)}#read iframe{flex:1;min-height:360px;border:1px solid var(--line);border-radius:10px;background:#fff;width:100%}
-.attachments{min-width:0}.attachments summary{color:var(--moss2);cursor:pointer;font-weight:600;line-height:1.65;min-height:32px;padding:4px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.attachment-list{max-height:7rem;overflow:auto;overflow-wrap:anywhere;word-break:break-word;margin:4px 0 0;padding:4px 8px 4px 28px;border-left:2px solid var(--line)}.attachment-list li{overflow-wrap:anywhere;word-break:break-word}
-#dlg{border:0;border-radius:15px;width:560px;max-width:94vw;padding:25px;box-shadow:var(--shadow)}#dlg::backdrop{background:#15241b66;backdrop-filter:blur(2px)}#dlg form{display:grid;gap:12px}.modal-title{font-size:23px}.dialog-actions{display:flex;gap:8px;justify-content:flex-end}.mobile-only{display:none}.file-picker{font-size:14px}.file-picker input{margin-top:6px;padding:8px}.compose-file-list{display:grid;gap:6px;list-style:none;margin:0;padding:0}.compose-file-list:empty{display:none}.compose-file-list li{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px;background:var(--mist);border-radius:7px;font-size:13px}.compose-file-name{min-width:0;overflow-wrap:anywhere}.compose-file-remove{flex:none;border:0;background:transparent;color:var(--err);font:inherit;cursor:pointer}
-#side{overflow:auto}
+:root{--paper:#FDFBF7;--paper-alt:#F5F5F5;--ink:#1A1A1A;--ink-soft:#4A4A4A;--highlight:#FFFF00;--line:#CFCBC2}
+*,*::before,*::after{box-sizing:border-box;transition:none;animation:none}
+html,body{height:100%;margin:0}
+body{background-color:var(--paper);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.4' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.025'/%3E%3C/svg%3E");color:var(--ink);font-family:Georgia,"Iowan Old Style","Times New Roman",serif;font-size:16px;line-height:1.65}
+button,input,textarea{font:inherit}
+.btn{min-height:40px;padding:0 16px;border:1px solid var(--ink);border-radius:2px;background:var(--ink);color:var(--paper);font-weight:700;cursor:pointer}
+.btn:hover{background:#000;text-decoration:underline}
+.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--ink);font-weight:600}
+.btn.ghost:hover{background:var(--paper-alt);text-decoration:underline}
+.btn:disabled{opacity:.5;cursor:wait;text-decoration:none}
+input,textarea{width:100%;padding:10px 12px;border:1px solid var(--ink);border-radius:2px;background:var(--paper);color:var(--ink)}
+:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+#login{height:100%;display:grid;place-items:center;padding:24px}
+#login form{width:400px;max-width:100%;display:grid;gap:14px;padding:34px;background:var(--paper);border:2px solid var(--ink);border-radius:2px}
+h1,h2{font-weight:700;line-height:1.2;margin:0}
+#login h1{padding-bottom:10px;border-bottom:2px solid var(--ink)}
+.tagline{color:var(--ink-soft);font-size:15px;margin:-4px 0 6px}
+.err{color:var(--ink);font-size:14px;font-weight:700;min-height:20px}
+.err:not(:empty){padding-left:8px;border-left:3px solid var(--ink)}
+#app{display:none;height:100%;grid-template-columns:230px 360px minmax(0,1fr);overflow:hidden}
+#side{background:var(--paper-alt);color:var(--ink);border-right:2px solid var(--ink);padding:20px 14px;display:flex;flex-direction:column;gap:10px;overflow:auto}
+.logo{font-size:24px;font-weight:700;line-height:1.2;padding:0 8px 10px;border-bottom:2px solid var(--ink)}
+.account{font-size:13px;color:var(--ink-soft);padding:0 8px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#side #nw{width:100%;background:var(--ink);color:var(--paper);border:1px solid var(--ink);margin-bottom:4px}
+.folder-list{display:grid;gap:2px}
+#side button.f{text-align:left;background:transparent;border:0;border-left:3px solid transparent;color:var(--ink-soft);padding:10px 12px;border-radius:0;cursor:pointer;min-height:42px}
+#side button.f:hover{color:var(--ink);text-decoration:underline}
+#side button.f.on{background:var(--highlight);color:var(--ink);font-weight:700;border-left:3px solid var(--ink)}
 #side #logout{margin-top:auto}
-#side .err{color:#ffd8cf}
-#side .btn.ghost{color:inherit}
- .list-tools{display:flex;align-items:center;gap:8px;white-space:nowrap}
- .date-filter{padding:10px 16px;border-top:1px solid var(--line)}
- .date-filter summary{color:var(--moss);font-weight:600;cursor:pointer}
- .date-filter form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
- .date-filter label{min-width:0;font-size:13px}
- .date-filter input{min-width:0;margin-top:4px;padding:8px;font-size:14px}
- .date-filter-actions,.date-filter-note{grid-column:1/-1}
- .date-filter-actions{display:flex;flex-wrap:wrap;gap:8px}
- .date-filter-note{margin:0;font-size:12px}
- #date-filter-error:empty{display:none}
- .list-footer{display:grid;justify-items:center;padding:0 16px 16px}
- .list-footer #list-status{margin:6px 0;text-align:center}
- .list-footer #list-status:empty{margin:0}
- .list-body{min-height:0}
+#side .err{color:var(--ink)}
+#side .btn.ghost{color:var(--ink)}
+#list{background:var(--paper);border-right:1px solid var(--ink);overflow:auto;min-width:0}
+.list-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:18px 16px 12px;position:sticky;top:0;background:var(--paper);border-bottom:2px solid var(--ink);z-index:1}
+.list-head h2{font-size:18px}
+.count{color:var(--ink-soft);font-size:13px}
+.menu,.drawer-close{display:none}
+.list-body{min-height:0}
+.it{padding:14px 16px;border-top:1px solid var(--line);border-left:4px solid transparent;cursor:pointer;min-height:78px}
+.it:first-child{border-top:0}
+.it:hover{background:var(--paper-alt)}
+.it.on{background:var(--paper-alt);border-left:4px solid var(--ink)}
+.it .a{display:flex;justify-content:space-between;gap:8px;font-size:14px}
+.it .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.it.new .n,.it.new .s{font-weight:700}
+.it.new .n{background:var(--highlight);color:var(--ink);padding:0 4px}
+.it .s{font-size:14px;color:var(--ink-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px}
+.meta{color:var(--ink-soft);font-size:14px;line-height:1.65}
+.date{font-size:12px;white-space:nowrap}
+#read{padding:24px clamp(20px,4vw,48px);overflow:auto;display:flex;flex-direction:column;gap:14px;min-width:0}
+.read-top{display:flex;gap:8px;align-items:center;min-height:40px;padding-bottom:10px;border-bottom:2px solid var(--ink)}
+.read-title{font-size:clamp(22px,3vw,30px);overflow-wrap:anywhere}
+.read-actions{display:flex;gap:8px;margin-left:auto}
+.read-empty{margin:auto;text-align:center;color:var(--ink-soft)}
+.reader-preview{max-width:42rem;width:100%;margin:0 auto;padding:1.5rem 0}
+.reader-preview header{padding-bottom:12px;border-bottom:2px solid var(--ink);margin-bottom:16px}
+.reader-preview h2{font-size:clamp(22px,3vw,28px);margin:0 0 8px}
+#read iframe{flex:1;min-height:360px;border:1px solid var(--ink);border-radius:2px;background:var(--paper);width:100%}
+.attachments{min-width:0}
+.attachments summary{color:var(--ink);cursor:pointer;font-weight:700;line-height:1.65;min-height:32px;padding:4px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.attachment-list{max-height:7rem;overflow:auto;overflow-wrap:anywhere;word-break:break-word;margin:4px 0 0;padding:4px 8px 4px 28px;border-left:2px solid var(--ink)}
+.attachment-list li{overflow-wrap:anywhere;word-break:break-word}
+#dlg{background:var(--paper);color:var(--ink);border:2px solid var(--ink);border-radius:2px;width:560px;max-width:94vw;padding:25px}
+#dlg::backdrop{background:rgba(26,26,26,.35)}
+#dlg form{display:grid;gap:12px}
+.modal-title{font-size:23px;padding-bottom:8px;border-bottom:2px solid var(--ink)}
+.dialog-actions{display:flex;gap:8px;justify-content:flex-end}
+.mobile-only{display:none}
+.file-picker{font-size:14px}
+.file-picker input{margin-top:6px;padding:8px}
+.compose-file-list{display:grid;gap:6px;list-style:none;margin:0;padding:0}
+.compose-file-list:empty{display:none}
+.compose-file-list li{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px;background:var(--paper-alt);border:1px solid var(--line);border-radius:2px;font-size:13px}
+.compose-file-name{min-width:0;overflow-wrap:anywhere}
+.compose-file-remove{flex:none;border:0;background:transparent;color:var(--ink);font:inherit;font-weight:700;text-decoration:underline;cursor:pointer}
+.list-tools{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.date-filter{padding:10px 16px;border-bottom:1px solid var(--line)}
+.date-filter summary{color:var(--ink);font-weight:700;cursor:pointer}
+.date-filter form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
+.date-filter label{min-width:0;font-size:13px}
+.date-filter input{min-width:0;margin-top:4px;padding:8px;font-size:14px}
+.date-filter-actions,.date-filter-note{grid-column:1/-1}
+.date-filter-actions{display:flex;flex-wrap:wrap;gap:8px}
+.date-filter-note{margin:0;font-size:12px}
+#date-filter-error:empty{display:none}
+.list-footer{display:grid;justify-items:center;padding:0 16px 16px}
+.list-footer #list-status{margin:6px 0;text-align:center}
+.list-footer #list-status:empty{margin:0}
 #refresh-list{padding:0 10px}
+#notice{display:none;position:fixed;z-index:10;left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(560px,calc(100vw - 32px));padding:14px 18px;background:var(--paper);color:var(--ink);border:2px solid var(--ink);border-left:6px solid var(--highlight);border-radius:2px}
 .notice-body{display:grid;gap:8px}
 .notice-actions{display:flex;flex-wrap:wrap;gap:8px}
-.notice-btn{min-height:34px;padding:0 12px;border:1px solid #d2b25c;border-radius:8px;background:#fff;color:#684b00;font-weight:600;cursor:pointer}
-.notice-btn:hover{background:#fdf7e3}
-.notice-btn:disabled{opacity:.55;cursor:wait}
+.notice-btn{min-height:34px;padding:0 12px;border:1px solid var(--ink);border-radius:2px;background:var(--paper-alt);color:var(--ink);font-weight:700;cursor:pointer}
+.notice-btn:hover{background:var(--highlight);text-decoration:underline}
+.notice-btn:disabled{opacity:.5;cursor:wait;text-decoration:none}
 @media(max-width:900px){
   #app{grid-template-columns:220px minmax(0,1fr)}
   #list{grid-column:2}
@@ -50,12 +109,12 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
 }
 @media(max-width:600px){
   #app{grid-template-columns:minmax(0,1fr)}
-  #side{display:none}
+  #side{display:none;border-right:0}
   #app.folders-open #side{display:flex}
   #app.folders-open #list{display:none}
-  .side-head{display:flex;align-items:center}
-  .logo{padding-bottom:0}
-  .drawer-close{display:block;margin-left:auto;background:none;border:1px solid #ffffff55;color:#fff;border-radius:8px;padding:5px 10px;cursor:pointer}
+  .side-head{display:flex;align-items:center;padding-bottom:10px;border-bottom:2px solid var(--ink)}
+  .logo{padding-bottom:0;border-bottom:0}
+  .drawer-close{display:block;margin-left:auto;background:transparent;border:1px solid var(--ink);color:var(--ink);border-radius:2px;padding:5px 10px;font-weight:600;cursor:pointer}
   #list{grid-column:1;border:0}
   .list-head{padding-top:14px}
   .menu{display:inline-flex;align-items:center;padding:0 11px;min-height:40px}
@@ -65,7 +124,7 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
   .read-top{flex-wrap:wrap}
 }
 @media(max-width:600px) and (max-height:520px){#read .read-top{min-height:34px}#read .read-top .btn{min-height:34px}}
-@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
 </style>
 </head>
 <body>
@@ -73,7 +132,7 @@ input,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-
  <label>Mã PIN (8–16 chữ số)<input id="pin" type="password" inputmode="numeric" pattern="[0-9]{8,16}" maxlength="16" autocomplete="off" required></label>
 <div class="err" id="le" role="alert" aria-live="polite"></div><button class="btn" id="login-btn" disabled>Đăng nhập</button></form></div>
  <main id="app">
- <div id="notice" role="status" aria-live="polite" style="display:none;position:fixed;z-index:10;left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(560px,calc(100vw - 32px));padding:14px 18px;background:#fff4d6;color:#684b00;border:1px solid #e7d08b;border-radius:10px;box-shadow:0 8px 28px #15241b33"></div>
+ <div id="notice" role="status" aria-live="polite"></div>
  <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><div class="folder-list" id="fl"></div><button class="btn ghost" id="clear-device-cache" type="button">Xóa bộ nhớ đệm trên máy</button><button class="btn ghost" id="logout">Đăng xuất</button></nav>
  <section id="list" aria-label="Danh sách thư">
   <header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><div class="list-tools"><span class="count" id="list-count"></span><button class="btn ghost" id="refresh-list" type="button" aria-label="Làm mới" title="Làm mới">↻</button></div></header>
@@ -126,8 +185,16 @@ const cachedMessageLimit = 300;
 const listCacheKey = name => `list:${name}`;
 const listTimeout = 25_000;
 const messageTimeout = 30_000;
-const messageCacheLimit = 20;
+const messageCacheLimit = 30;
 const messageBodyCache = new Map();
+const idbName = 'gaia-mail-bodies-v1';
+const idbStore = 'messages';
+const idbBodyLimit = 100;
+const prefetchBatchSize = 5;
+const prefetchDelay = 600;
+let bodyDbPromise = null;
+let prefetchTimer = null;
+let prefetchAbort = null;
 const sentFolderNames = new Set(['sent', 'sent mail', 'sent items', 'sent messages', 'đã gửi', 'da gui']);
 const isSentFolder = name => {
   const leaf = String(name || '').replace(/^INBOX\./i, '').split(/[./]/).pop().trim().toLocaleLowerCase();
@@ -203,6 +270,227 @@ function forgetFolderMessageBodies(folderName) {
   const prefix = `${folderName}\0`;
   for (const key of messageBodyCache.keys()) {
     if (key.startsWith(prefix)) messageBodyCache.delete(key);
+  }
+}
+
+function idbBodyKey(cacheId, folderName, uidValidity, uid) {
+  return `${cacheId}\0${folderName}\0${uidValidity || ''}\0${uid}`;
+}
+
+function openBodyDb() {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  if (bodyDbPromise) return bodyDbPromise;
+  bodyDbPromise = new Promise(resolve => {
+    try {
+      const req = indexedDB.open(idbName, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(idbStore)) {
+          const store = db.createObjectStore(idbStore, { keyPath: 'key' });
+          store.createIndex('byCacheSaved', ['cacheId', 'savedAt']);
+          store.createIndex('byCacheFolder', ['cacheId', 'folder']);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => {
+        bodyDbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => resolve(null);
+    } catch {
+      bodyDbPromise = null;
+      resolve(null);
+    }
+  });
+  return bodyDbPromise;
+}
+
+async function idbGetBody(key) {
+  if (!key) return null;
+  const db = await openBodyDb();
+  if (!db) return null;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(idbStore, 'readwrite');
+      const store = tx.objectStore(idbStore);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        const record = req.result;
+        if (!record) return resolve(null);
+        const age = Date.now() - record.savedAt;
+        if (!Number.isFinite(record.savedAt) || age < 0 || age >= deviceMaxAge) {
+          try { store.delete(key); } catch {}
+          return resolve(null);
+        }
+        resolve(record.message || null);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbPutBody({ key, cacheId, folder: folderName, message }) {
+  if (!key || !cacheId) return;
+  const db = await openBodyDb();
+  if (!db) return;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(idbStore, 'readwrite');
+      const store = tx.objectStore(idbStore);
+      store.put({ key, cacheId, folder: folderName, savedAt: Date.now(), message });
+      const idx = store.index('byCacheSaved');
+      const range = IDBKeyRange.bound([cacheId, 0], [cacheId, Infinity]);
+      const countReq = idx.count(range);
+      countReq.onsuccess = () => {
+        let excess = countReq.result - idbBodyLimit;
+        if (excess <= 0) return;
+        const curReq = idx.openCursor(range);
+        curReq.onsuccess = () => {
+          const cursor = curReq.result;
+          if (cursor && excess > 0) {
+            cursor.delete();
+            excess--;
+            cursor.continue();
+          }
+        };
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbDeleteBody(key) {
+  if (!key) return;
+  const db = await openBodyDb();
+  if (!db) return;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(idbStore, 'readwrite');
+      tx.objectStore(idbStore).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbDeleteFolder(cacheId, folderName) {
+  if (!cacheId || !folderName) return;
+  const db = await openBodyDb();
+  if (!db) return;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(idbStore, 'readwrite');
+      const idx = tx.objectStore(idbStore).index('byCacheFolder');
+      const curReq = idx.openCursor(IDBKeyRange.only([cacheId, folderName]));
+      curReq.onsuccess = () => {
+        const cursor = curReq.result;
+        if (cursor) {
+          cursor.delete();
+          cursor.continue();
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbClearCache(cacheId) {
+  const db = await openBodyDb();
+  if (!db) return;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(idbStore, 'readwrite');
+      const store = tx.objectStore(idbStore);
+      if (!cacheId) {
+        store.clear();
+      } else {
+        const idx = store.index('byCacheSaved');
+        const curReq = idx.openCursor(IDBKeyRange.bound([cacheId, 0], [cacheId, Infinity]));
+        curReq.onsuccess = () => {
+          const cursor = curReq.result;
+          if (cursor) {
+            cursor.delete();
+            cursor.continue();
+          }
+        };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function cancelPrefetch() {
+  if (prefetchTimer) {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = null;
+  }
+  prefetchAbort?.abort();
+  prefetchAbort = null;
+}
+
+function schedulePrefetch() {
+  cancelPrefetch();
+  if (!currentCacheId || !activeList?.uidValidity || !activeList.items.length) return;
+  const targetFolder = activeList.folder;
+  const uidValidity = activeList.uidValidity;
+  prefetchTimer = setTimeout(() => {
+    prefetchTimer = null;
+    runPrefetch(targetFolder, uidValidity);
+  }, prefetchDelay);
+}
+
+async function runPrefetch(targetFolder, uidValidity) {
+  const generation = authGeneration;
+  if (!currentCacheId || sendPending || listBusy ||
+      folder !== targetFolder || activeList?.uidValidity !== uidValidity) return;
+  const candidates = activeList.items.slice(0, prefetchBatchSize);
+  const missing = [];
+  for (const item of candidates) {
+    const l1Key = messageBodyCacheKey(targetFolder, uidValidity, item.uid);
+    if (messageBodyCache.has(l1Key)) continue;
+    const l2Key = idbBodyKey(currentCacheId, targetFolder, uidValidity, item.uid);
+    const l2 = await idbGetBody(l2Key);
+    if (generation !== authGeneration || folder !== targetFolder || activeList?.uidValidity !== uidValidity) return;
+    if (l2) {
+      rememberMessageBody(l1Key, l2);
+    } else {
+      missing.push(item.uid);
+    }
+  }
+  if (!missing.length) return;
+  if (generation !== authGeneration || sendPending || listBusy ||
+      folder !== targetFolder || activeList?.uidValidity !== uidValidity) return;
+  const controller = new AbortController();
+  prefetchAbort = controller;
+  try {
+    const result = await api('prefetch', { folder: targetFolder, uidValidity, uids: missing }, controller.signal);
+    if (generation !== authGeneration || controller.signal.aborted) return;
+    const entries = Object.entries(result?.messages || {});
+    for (const [uidStr, message] of entries) {
+      const uid = Number(uidStr);
+      if (!Number.isSafeInteger(uid)) continue;
+      const l1Key = messageBodyCacheKey(targetFolder, uidValidity, uid);
+      rememberMessageBody(l1Key, message);
+      const l2Key = idbBodyKey(currentCacheId, targetFolder, uidValidity, uid);
+      await idbPutBody({ key: l2Key, cacheId: currentCacheId, folder: targetFolder, message });
+    }
+  } catch { /* prefetch is best-effort */ }
+  finally {
+    if (prefetchAbort === controller) prefetchAbort = null;
   }
 }
 
@@ -614,6 +902,7 @@ function expireLogin(message = '') {
   messageRequest++;
   listAbort?.abort();
   messageAbort?.abort();
+  cancelPrefetch();
   clearPendingRetryTimer();
   if (transientNoticeTimer) {
     clearTimeout(transientNoticeTimer);
@@ -731,7 +1020,7 @@ async function folders(refresh = false) {
     if (Date.now() - cached.savedAt < folderMaxAge) return;
   }
   if (!foldersCache.length) {
-    $('#fl').innerHTML = '<span class="meta" style="padding:8px 10px;color:#d5e4da">Đang tải thư mục…</span>';
+    $('#fl').innerHTML = '<span class="meta" style="padding:8px 10px">Đang tải thư mục…</span>';
   }
   try {
     const result = await api('folders');
@@ -788,6 +1077,7 @@ function renderList(result, savedAt = Date.now()) {
     : '<p class="meta" style="padding:22px">Không có thư trong khoảng ngày này.</p>';
   if (focused) body.querySelector(`[data-u="${focused}"]`)?.focus({ preventScroll: true });
   updateListControls();
+  schedulePrefetch();
 }
 
 function validListSnapshot(entry) {
@@ -841,6 +1131,7 @@ async function load(refresh = false) {
   const useDeviceCache = filter === noDateFilter;
   const key = listCacheKey(targetFolder);
   listAbort?.abort();
+  cancelPrefetch();
   const controller = new AbortController();
   listAbort = controller;
   let timedOut = false;
@@ -907,6 +1198,7 @@ async function loadOlder() {
   query.set('before', current.nextBefore);
   if (current.uidValidity) query.set('uidValidity', current.uidValidity);
   listAbort?.abort();
+  cancelPrefetch();
   const controller = new AbortController();
   listAbort = controller;
   let timedOut = false;
@@ -939,6 +1231,7 @@ async function loadOlder() {
     if (error.status === 409) {
       forgetEntry(listCacheKey(folder));
       forgetFolderMessageBodies(folder);
+      idbDeleteFolder(currentCacheId, folder);
       load(true);
       return;
     }
@@ -992,22 +1285,33 @@ function renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message) 
       <meta name="referrer" content="no-referrer">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
       <style>
-        *{box-sizing:border-box}body{font-family:system-ui,sans-serif;margin:0;color:#15241b;overflow-wrap:anywhere}
-        .mail-info{padding:20px 24px 14px;border-bottom:1px solid #d7e1da}
-        .mail-info h1{font-family:Georgia,serif;font-size:clamp(22px,4vw,30px);font-weight:500;margin:0 0 12px}
-        .mail-meta{color:#607067;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
-        .mail-meta b{color:#35473c}
-        .attachments{margin-top:8px}.attachments summary{color:#2d6549;cursor:pointer;font-weight:600}
+        :root{--paper:#FDFBF7;--paper-alt:#F5F5F5;--ink:#1A1A1A;--ink-soft:#4A4A4A;--highlight:#FFFF00}
+        *,*::before,*::after{box-sizing:border-box;transition:none;animation:none}
+        body{margin:0;background-color:var(--paper);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.4' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.025'/%3E%3C/svg%3E");color:var(--ink);font-family:Georgia,"Iowan Old Style","Times New Roman",serif;font-size:1.125rem;line-height:1.65;overflow-wrap:anywhere}
+        article{max-width:42rem;margin:0 auto;padding:2rem 1.75rem 3rem}
+        header{padding-bottom:1rem;border-bottom:2px solid var(--ink);margin-bottom:1.5rem}
+        h1,h2{font-weight:700;line-height:1.2;margin:0 0 .75rem}
+        h1{font-size:clamp(22px,4vw,30px)}
+        .byline,.meta{color:var(--ink-soft);font-size:.92rem;line-height:1.6;overflow-wrap:anywhere}
+        .meta b{color:var(--ink)}
+        .attachments{margin-top:.6rem}.attachments summary{color:var(--ink);cursor:pointer;font-weight:700}
         .attachment-list{padding-left:22px;overflow-wrap:anywhere}
-        .message-body{padding:20px 24px 36px;overflow-wrap:anywhere;word-break:break-word}
+        .message-body{overflow-wrap:anywhere;word-break:break-word}
         .message-body img{max-width:100%;height:auto}
-        @media(max-width:600px){.mail-info{padding:14px 15px 10px}.mail-info h1{margin-bottom:8px}.mail-meta{font-size:13px}.message-body{padding:16px 15px 28px}}
+        blockquote{margin:1.5rem 0;padding-left:1.25rem;border-left:4px solid var(--ink);font-style:italic}
+        mark{background:var(--highlight);color:var(--ink)}
+        a{color:var(--ink);text-decoration:underline}
+        @media(max-width:600px){article{padding:1.1rem 1rem 2rem}body{font-size:1rem}}
       </style>
-      </head><body><header class="mail-info"><h1>${esc(message.subject || '(Không có tiêu đề)')}</h1>
-      <div class="mail-meta"><div><b>Từ:</b> ${esc(message.from)}</div><div><b>Đến:</b> ${esc(message.to)}</div><div>${esc(fmt(message.date))}</div>${attachmentBlock}</div>
-      ${imageHint}</header><main class="message-body">${body}</main></body></html>`;
+      </head><body><article><header><h1>${esc(message.subject || '(Không có tiêu đề)')}</h1>
+      <div class="meta"><div><b>Từ:</b> ${esc(message.from)}</div><div><b>Đến:</b> ${esc(message.to)}</div><div>${esc(fmt(message.date))}</div>${attachmentBlock}</div>
+      ${imageHint}</header><main class="message-body">${body}</main></article></body></html>`;
   $('#rp').disabled = false;
   $('#dl').disabled = Boolean(deletingMessage);
+}
+
+function syncSeenInBackground(targetFolder, uid, uidValidity) {
+  api('seen', { folder: targetFolder, uid, uidValidity }).catch(() => {});
 }
 
 async function openMessage(selectedUid) {
@@ -1015,6 +1319,7 @@ async function openMessage(selectedUid) {
   const selectedFolder = folder;
   const uidValidity = activeList?.uidValidity;
   if (deletingMessage?.folder === selectedFolder && deletingMessage.uid === selectedUid) return;
+  cancelPrefetch();
   const request = ++messageRequest;
   cur = null;
   if (messageAbort) messageAbort.abort();
@@ -1029,17 +1334,41 @@ async function openMessage(selectedUid) {
   $('#list-body').querySelector(`[data-u="${selectedUid}"]`)?.classList.add('on');
   $('#app').classList.add('reading');
   clearReaderContent();
-  $('#read').insertAdjacentHTML('beforeend', '<p class="meta reader-state">Đang mở thư…</p>');
+  const previewRow = activeList?.items?.find(item => item.uid === selectedUid);
+  const needsServerSeen = Boolean(previewRow && !previewRow.seen);
+  if (previewRow) {
+    const party = isSentFolder(selectedFolder) && previewRow.to ? `Đến: ${previewRow.to}` : previewRow.from;
+    $('#read').insertAdjacentHTML('beforeend',
+      `<div class="reader-preview reader-state"><header><h2>${esc(previewRow.subject)}</h2><div class="meta">${esc(party)} · ${esc(fmt(previewRow.date))}</div></header><p class="meta">Đang tải nội dung thư…</p></div>`);
+  } else {
+    $('#read').insertAdjacentHTML('beforeend', '<p class="meta reader-state">Đang mở thư…</p>');
+  }
   $('#rp').disabled = true;
   $('#dl').disabled = true;
   if ($('#back').getClientRects().length) $('#back').focus();
   const cacheKey = uidValidity ? messageBodyCacheKey(selectedFolder, uidValidity, selectedUid) : '';
+  const l2Key = uidValidity && currentCacheId ? idbBodyKey(currentCacheId, selectedFolder, uidValidity, selectedUid) : '';
   const cachedMessage = cacheKey ? messageBodyCache.get(cacheKey) : null;
   if (cachedMessage) {
     clearTimeout(timeout);
     rememberMessageBody(cacheKey, cachedMessage);
     renderOpenedMessage(selectedFolder, selectedUid, uidValidity, cachedMessage);
+    if (needsServerSeen) syncSeenInBackground(selectedFolder, selectedUid, uidValidity);
     return;
+  }
+  if (l2Key) {
+    const l2Message = await idbGetBody(l2Key);
+    if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) {
+      clearTimeout(timeout);
+      return;
+    }
+    if (l2Message) {
+      clearTimeout(timeout);
+      rememberMessageBody(cacheKey, l2Message);
+      renderOpenedMessage(selectedFolder, selectedUid, uidValidity, l2Message);
+      if (needsServerSeen) syncSeenInBackground(selectedFolder, selectedUid, uidValidity);
+      return;
+    }
   }
   try {
     const query = new URLSearchParams({ folder: selectedFolder, uid: selectedUid });
@@ -1051,12 +1380,14 @@ async function openMessage(selectedUid) {
       return;
     }
     if (cacheKey) rememberMessageBody(cacheKey, message);
+    if (l2Key) idbPutBody({ key: l2Key, cacheId: currentCacheId, folder: selectedFolder, message });
     renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message);
   } catch (error) {
     if ((timedOut || error.name !== 'AbortError') && request === messageRequest && generation === authGeneration) {
       if (error.status === 409 || error.status === 404) {
         forgetEntry(listCacheKey(selectedFolder));
         forgetFolderMessageBodies(selectedFolder);
+        idbDeleteFolder(currentCacheId, selectedFolder);
         load(true);
       }
       const errText = timedOut ? 'Máy chủ thư phản hồi quá chậm.' : error.message;
@@ -1088,6 +1419,7 @@ async function deleteCurrent() {
     await api('delete', {folder:target.folder, uid:target.uid, uidValidity:target.uidValidity});
     if (generation !== authGeneration) return;
     messageBodyCache.delete(messageBodyCacheKey(target.folder, target.uidValidity, target.uid));
+    if (currentCacheId) idbDeleteBody(idbBodyKey(currentCacheId, target.folder, target.uidValidity, target.uid));
     const deletedKey = listCacheKey(target.folder);
     const deletedCache = cachedEntry(deletedKey);
     if (validListSnapshot(deletedCache) && deletedCache.value.uidValidity === target.uidValidity) {
@@ -1119,6 +1451,7 @@ async function deleteCurrent() {
     if (error.status === 409) {
       forgetEntry(listCacheKey(target.folder));
       forgetFolderMessageBodies(target.folder);
+      idbDeleteFolder(currentCacheId, target.folder);
       if (folder === target.folder) load(true);
     }
     if (cur?.folder === target.folder && cur.uid === target.uid && cur.uidValidity === target.uidValidity) {
@@ -1263,6 +1596,7 @@ $('#clear-device-cache').onclick = () => {
   cacheRevision++;
   deviceEntries.clear();
   messageBodyCache.clear();
+  idbClearCache(currentCacheId);
   try { if (deviceStorageKey) localStorage.removeItem(deviceStorageKey); }
   catch { /* storage is unavailable */ }
   if (pendingSent.some(item => !item.persisted)) persistPendingSent();
@@ -1333,6 +1667,7 @@ $('#cf').onsubmit = async event => {
   event.preventDefault();
   if (sendPending) return;
   sendPending = true;
+  cancelPrefetch();
   const generation = authGeneration;
   setBusy($('#send-btn'), true);
   setBusy($('#cc'), true);
