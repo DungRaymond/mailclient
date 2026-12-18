@@ -79,6 +79,10 @@ h1,h2{font-weight:700;line-height:1.2;margin:0}
 .compose-file-name{min-width:0;overflow-wrap:anywhere}
 .compose-file-remove{flex:none;border:0;background:transparent;color:var(--ink);font:inherit;font-weight:700;text-decoration:underline;cursor:pointer}
 .list-tools{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.mail-search{padding:10px 16px;border-bottom:1px solid var(--line);display:grid;gap:8px}
+.mail-search input{padding:8px 10px;font-size:14px}
+.mail-search-actions{display:flex;gap:8px}
+.mail-search-actions .btn{min-height:36px;padding:0 14px;font-size:14px}
 .date-filter{padding:10px 16px;border-bottom:1px solid var(--line)}
 .date-filter summary{color:var(--ink);font-weight:700;cursor:pointer}
 .date-filter form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
@@ -136,6 +140,14 @@ h1,h2{font-weight:700;line-height:1.2;margin:0}
  <nav id="side" aria-label="Thư mục"><div class="side-head"><div class="logo">Gaia Mail</div><button class="drawer-close" id="drawer-close" aria-label="Đóng thư mục">Đóng</button></div><div class="account">Hộp thư riêng</div><button class="btn" id="nw">＋ Soạn thư</button><div class="folder-list" id="fl"></div><button class="btn ghost" id="clear-device-cache" type="button">Xóa bộ nhớ đệm trên máy</button><button class="btn ghost" id="logout">Đăng xuất</button></nav>
  <section id="list" aria-label="Danh sách thư">
   <header class="list-head"><button class="btn ghost menu" id="folder-toggle" aria-label="Mở thư mục">☰</button><h2 id="list-title">Hộp thư đến</h2><div class="list-tools"><span class="count" id="list-count"></span><button class="btn ghost" id="refresh-list" type="button" aria-label="Làm mới" title="Làm mới">↻</button></div></header>
+  <form class="mail-search" id="search-form" role="search">
+    <input id="search-account" type="search" maxlength="200" placeholder="Tìm theo tài khoản (từ / đến)…" aria-label="Tìm theo tài khoản">
+    <input id="search-subject" type="search" maxlength="200" placeholder="Tìm theo tiêu đề…" aria-label="Tìm theo tiêu đề">
+    <div class="mail-search-actions">
+      <button class="btn" type="submit">Tìm</button>
+      <button class="btn ghost" type="button" id="clear-search" hidden>Xóa tìm</button>
+    </div>
+  </form>
   <details class="date-filter" id="date-filter">
     <summary>Lọc theo ngày <span class="count" id="date-filter-active"></span></summary>
     <form id="date-filter-form">
@@ -160,7 +172,9 @@ const nice = name => label[name.replace(/^INBOX\./,'')] || name.replace(/^INBOX\
 const dateFormat = new Intl.DateTimeFormat('vi-VN', {dateStyle:'short', timeStyle:'short'});
 const fmt = date => date ? dateFormat.format(new Date(date)) : '';
 const noDateFilter = { dateFrom: '', dateTo: '' };
+const noSearchFilter = { account: '', subject: '' };
 let dateFilter = noDateFilter;
+let searchFilter = noSearchFilter;
 let folder = 'INBOX';
 let cur = null;
 let foldersCache = [];
@@ -929,6 +943,9 @@ function expireLogin(message = '') {
   $('#app').classList.remove('reading', 'folders-open');
   folder = 'INBOX';
   dateFilter = noDateFilter;
+  searchFilter = noSearchFilter;
+  $('#search-form').reset();
+  $('#clear-search').hidden = true;
   $('#date-filter').open = false;
   $('#date-filter-form').reset();
   $('#date-filter-active').textContent = '';
@@ -1068,13 +1085,13 @@ function updateListControls() {
 }
 
 function renderList(result, savedAt = Date.now()) {
-  activeList = { ...result, folder, savedAt, dateFilter };
+  activeList = { ...result, folder, savedAt, dateFilter, searchFilter };
   const focused = document.activeElement?.closest('.it')?.dataset.u;
   const body = $('#list-body');
   if (result.items.length) body.innerHTML = messageRows(result.items);
-  else body.innerHTML = dateFilter === noDateFilter
+  else body.innerHTML = dateFilter === noDateFilter && searchFilter === noSearchFilter
     ? '<p class="meta" style="padding:22px">Thư mục trống.</p>'
-    : '<p class="meta" style="padding:22px">Không có thư trong khoảng ngày này.</p>';
+    : '<p class="meta" style="padding:22px">Không tìm thấy thư phù hợp.</p>';
   if (focused) body.querySelector(`[data-u="${focused}"]`)?.focus({ preventScroll: true });
   updateListControls();
   schedulePrefetch();
@@ -1115,10 +1132,12 @@ function keepCachedOlder(result, cached) {
   };
 }
 
-function listQuery(folder, filter) {
+function listQuery(folder, filter, search = noSearchFilter) {
   const query = new URLSearchParams({ folder });
   if (filter.dateFrom) query.set('dateFrom', filter.dateFrom);
   if (filter.dateTo) query.set('dateTo', filter.dateTo);
+  if (search.account) query.set('account', search.account);
+  if (search.subject) query.set('subject', search.subject);
   return query;
 }
 
@@ -1128,7 +1147,8 @@ async function load(refresh = false) {
   const revision = cacheRevision;
   const targetFolder = folder;
   const filter = dateFilter;
-  const useDeviceCache = filter === noDateFilter;
+  const search = searchFilter;
+  const useDeviceCache = filter === noDateFilter && search === noSearchFilter;
   const key = listCacheKey(targetFolder);
   listAbort?.abort();
   cancelPrefetch();
@@ -1142,7 +1162,7 @@ async function load(refresh = false) {
   listBusy = false;
   $('#list-title').textContent = nice(folder);
   $('#list-status').textContent = '';
-  if (activeList?.folder !== targetFolder || activeList.dateFilter !== filter) {
+  if (activeList?.folder !== targetFolder || activeList.dateFilter !== filter || activeList.searchFilter !== search) {
     activeList = null;
     $('#list').scrollTop = 0;
   }
@@ -1162,7 +1182,7 @@ async function load(refresh = false) {
     $('#list-status').textContent = 'Đang cập nhật danh sách…';
   }
   try {
-    const query = listQuery(targetFolder, filter);
+    const query = listQuery(targetFolder, filter, search);
     const result = await api(`list?${query}`, null, controller.signal);
     if (request !== listRequest || generation !== authGeneration) return;
     const canSave = useDeviceCache && revision === cacheRevision;
@@ -1194,7 +1214,7 @@ async function loadOlder() {
   const request = ++listRequest;
   const generation = authGeneration;
   const revision = cacheRevision;
-  const query = listQuery(current.folder, current.dateFilter);
+  const query = listQuery(current.folder, current.dateFilter, current.searchFilter);
   query.set('before', current.nextBefore);
   if (current.uidValidity) query.set('uidValidity', current.uidValidity);
   listAbort?.abort();
@@ -1218,7 +1238,7 @@ async function loadOlder() {
     current.items = current.items.concat(older);
     current.total = Math.max(current.items.length, result.total);
     current.nextBefore = result.nextBefore;
-    if (current.dateFilter === noDateFilter && revision === cacheRevision) {
+    if (current.dateFilter === noDateFilter && current.searchFilter === noSearchFilter && revision === cacheRevision) {
       rememberList(listCacheKey(current.folder), current, current.savedAt);
     }
     $('#list-body').insertAdjacentHTML('beforeend', messageRows(older));
@@ -1251,6 +1271,20 @@ function applyDateFilter(filter) {
   if (dateFilter.dateFrom === filter.dateFrom && dateFilter.dateTo === filter.dateTo) return;
   dateFilter = filter;
   $('#date-filter-active').textContent = filter === noDateFilter ? '' : '· Đang lọc';
+  messageAbort?.abort();
+  messageRequest++;
+  $('#app').classList.remove('reading');
+  resetReader();
+  load();
+}
+
+function applySearchFilter(next) {
+  const account = String(next?.account || '').trim();
+  const subject = String(next?.subject || '').trim();
+  const normalized = account || subject ? { account, subject } : noSearchFilter;
+  if (searchFilter.account === normalized.account && searchFilter.subject === normalized.subject) return;
+  searchFilter = normalized;
+  $('#clear-search').hidden = searchFilter === noSearchFilter;
   messageAbort?.abort();
   messageRequest++;
   $('#app').classList.remove('reading');
@@ -1575,6 +1609,14 @@ $('#refresh-list').onclick = () => {
   folders(true);
   load(true);
   if (pendingSent.some(item => !item.blocked)) flushPendingSent(false);
+};
+$('#search-form').onsubmit = event => {
+  event.preventDefault();
+  applySearchFilter({ account: $('#search-account').value, subject: $('#search-subject').value });
+};
+$('#clear-search').onclick = () => {
+  $('#search-form').reset();
+  applySearchFilter(noSearchFilter);
 };
 $('#date-filter-form').onsubmit = event => {
   event.preventDefault();

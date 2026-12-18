@@ -56,6 +56,10 @@
 - **Mở rộng `detachableParts` & Skeleton tiêu đề tức thì:** Cho phép tách tệp đính kèm không phải `text/*`/`message/*`/`cid:` kể cả khi mang `disposition: 'inline'` (không có `file.id`), đồng thời hiển thị ngay tiêu đề/người gửi/ngày từ danh sách trong lúc chờ tải nội dung nếu chưa có trong cache.
 - **Giao diện E-Ink / Paper:** Chuyển toàn bộ giao diện chính và khung đọc `<iframe srcdoc>` sang phong cách giấy/E-Ink (`#FDFBF7`, `#F5F5F5`, `#1A1A1A`, `#4A4A4A`, `#FFFF00`), nền hạt giấy `0.025`, font serif `Georgia`, bỏ toàn bộ transition/animation và giữ nguyên bố cục, khả năng truy cập WCAG AA và `prefers-reduced-motion`.
 
+### Tìm kiếm thư theo tài khoản & tiêu đề + tinh chỉnh E-Ink (2026-12-18)
+- **Tìm kiếm IMAP (`server.js`, `index.html`):** Bổ sung ô tìm kiếm theo tài khoản (`OR FROM/TO`) và tên tiêu đề (`SUBJECT`) trên `/api/list` (`parseSearchTerm`, `buildSearchCriteria`), kết hợp được với bộ lọc ngày và phân trang `loadOlder` mà không ghi đè cache danh sách mặc định.
+- **Tinh chỉnh E-Ink:** Chuyển font sang `"Helvetica Neue", Helvetica, Arial, sans-serif` và đổi `--highlight` sang `#E8E4DC` dịu mắt hơn.
+
 ---
 
 ### Các điểm hạn chế đã biết (Backlog / Lưu ý)

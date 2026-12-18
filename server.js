@@ -490,19 +490,34 @@ function sentDateCriteria(from, to) {
   return criteria;
 }
 
-async function readList(c, folder, { page, before, expectedValidity, dateCriteria }) {
+function parseSearchTerm(value) {
+  if (value === undefined) return '';
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length > 200 || /[\r\n\0]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function buildSearchCriteria({ dateFrom, dateTo, account, subject }) {
+  const criteria = dateFrom || dateTo ? sentDateCriteria(dateFrom, dateTo) : {};
+  if (account) criteria.or = [{ from: account }, { to: account }];
+  if (subject) criteria.subject = subject;
+  return Object.keys(criteria).length ? criteria : null;
+}
+
+async function readList(c, folder, { page, before, expectedValidity, searchCriteria }) {
   const lock = await c.getMailboxLock(folder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
   try {
     let total = c.mailbox.exists;
     const uidValidity = checkUidValidity(c.mailbox, expectedValidity);
     let messages;
     let hasOlder;
-    if (dateCriteria || before !== null) {
-      const criteria = dateCriteria || (before > 1 ? { uid: `1:${before - 1}` } : null);
+    if (searchCriteria || before !== null) {
+      const criteria = searchCriteria || (before > 1 ? { uid: `1:${before - 1}` } : null);
       const uids = total && criteria ? await c.search(criteria, { uid: true }) : [];
       if (!Array.isArray(uids)) throw new Error('IMAP UID search failed');
-      if (dateCriteria) total = uids.length;
-      const eligible = dateCriteria && before !== null ? uids.filter(uid => uid < before) : uids;
+      if (searchCriteria) total = uids.length;
+      const eligible = searchCriteria && before !== null ? uids.filter(uid => uid < before) : uids;
       eligible.sort((a, b) => a - b);
       const end = eligible.length - (before === null ? page * PAGE_SIZE : 0);
       if (end > 0) {
@@ -544,6 +559,8 @@ app.get('/api/list', wrap(req => {
   const before = parseUid(req.query.before);
   const dateFrom = parseCalendarDate(req.query.dateFrom);
   const dateTo = parseCalendarDate(req.query.dateTo);
+  const account = parseSearchTerm(req.query.account);
+  const subject = parseSearchTerm(req.query.subject);
   if (typeof folder !== 'string' || !Number.isSafeInteger(page) || page < 0 ||
       (req.query.before !== undefined && before === null) ||
       (req.query.dateFrom !== undefined && !dateFrom) ||
@@ -551,11 +568,14 @@ app.get('/api/list', wrap(req => {
       (dateFrom && dateTo && dateFrom > dateTo)) {
     throw new Error('Thư mục hoặc trang không hợp lệ');
   }
+  if (account === null || subject === null) {
+    throw new Error('Từ khóa tìm kiếm không hợp lệ');
+  }
   return withImap(client => readList(client, folderKey(folder), {
     page,
     before,
     expectedValidity: req.query.uidValidity,
-    dateCriteria: dateFrom || dateTo ? sentDateCriteria(dateFrom, dateTo) : null,
+    searchCriteria: buildSearchCriteria({ dateFrom, dateTo, account, subject }),
   }), { retry: true });
 }));
 

@@ -52,6 +52,7 @@
   - Sau khi gửi hoặc xóa thư, dùng `markEntryStale(key)` (đặt `savedAt = Date.now() - listMaxAge - 1`, **không** đặt `0` để tránh vượt `deviceMaxAge = 7 ngày` và bị `cachedEntry()` xóa mất). Nhờ đó UI hiển thị ngay danh sách cache rồi âm thầm làm mới ở nền.
   - Chỉ dùng `forgetEntry(key)` khi gặp lỗi mất đồng bộ `409` (`UIDVALIDITY` đổi) hoặc `404`.
   - `keepCachedOlder` giữ lại các trang thư cũ đã phân trang ngay cả khi `total` tăng lên do có thư mới ở đầu danh sách (`delta >= 0`).
+  - Tìm kiếm & lọc (`/api/list`): hỗ trợ `account` (IMAP `OR FROM <account> TO <account>`), `subject` (`SUBJECT`), và lọc ngày (`dateFrom`/`dateTo`); khi đang lọc hoặc tìm kiếm, **không** ghi đè cache danh sách thư mục vào `localStorage`.
 - **Cache nội dung thư 2 tầng (L1 RAM + L2 IndexedDB) & Tải trước (`prefetch`):**
   - **L1:** `messageBodyCache` (LRU tối đa `30` thư trong RAM, key `${folder}\0${uidValidity}\0${uid}`).
   - **L2:** IndexedDB `gaia-mail-bodies-v1` (tối đa `100` thư/tài khoản, TTL `deviceMaxAge = 7 ngày`), tách biệt hoàn toàn với `localStorage` để không tranh dung lượng của `pendingSent`.
