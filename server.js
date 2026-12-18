@@ -74,6 +74,11 @@ const parseUid = value => {
   return (typeof value === 'string' || typeof value === 'number') &&
     /^[0-9]+$/.test(String(value)) && uid > 0 && uid <= MAX_UID ? uid : null;
 };
+const parseDbId = value => {
+  const id = Number(value);
+  return (typeof value === 'string' || typeof value === 'number') &&
+    /^[1-9][0-9]*$/.test(String(value)) && Number.isSafeInteger(id) && id > 0 ? id : null;
+};
 
 function matchesOrigin(origin, host, protocol) {
   if (!host) return false;
@@ -470,6 +475,9 @@ app.post('/api/logout', (req, res) => {
 
 const SYNC_INITIAL_LIMIT = 150;
 const SYNC_RECENT_WINDOW = 60;
+const SYNC_BACKFILL_ENVELOPES_LIMIT = 200;
+const SYNC_BODY_BATCH_SIZE = 8;
+const SYNC_BODY_BUDGET_MS = 4_000;
 const useDb = () => Boolean(db.isEnabled() && cacheId);
 
 async function safeDb(label, fn) {
@@ -606,7 +614,126 @@ async function syncFolderFromImap(rawFolder) {
     syncedAt,
   }));
   const changed = imapResult.newItems.length > 0 || Boolean(reconciled) || imapResult.total !== existingMeta.total;
-  return { uidValidity: imapResult.uidValidity, total: imapResult.total, changed, syncedAt: syncedAt.toISOString() };
+  return { uidValidity: imapResult.uidValidity, total: imapResult.total, changed, syncedAt: syncedAt.toISOString(), fullySynced: existingMeta.fullySynced };
+}
+
+async function backfillOlderEnvelopes(rawFolder, meta) {
+  const folder = folderKey(rawFolder);
+  if (!useDb() || !meta?.uidValidity || meta.fullySynced) {
+    return { backfilledCount: 0, fullySynced: Boolean(meta?.fullySynced) };
+  }
+  if (!meta.oldestSyncedUid || meta.oldestSyncedUid <= 1) {
+    await safeDb('markFullySynced', () => db.updateFolderMeta(cacheId, folder, {
+      uidValidity: meta.uidValidity,
+      total: meta.total,
+      oldestSyncedUid: meta.oldestSyncedUid,
+      fullySynced: true,
+      syncedAt: meta.syncedAt || new Date(),
+    }));
+    return { backfilledCount: 0, fullySynced: true };
+  }
+
+  const fetched = await withImap(async c => {
+    const lock = await c.getMailboxLock(folder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+    try {
+      checkUidValidity(c.mailbox, meta.uidValidity);
+      const foundUids = await c.search({ uid: `1:${meta.oldestSyncedUid - 1}` }, { uid: true });
+      const olderUids = Array.isArray(foundUids)
+        ? foundUids.filter(uid => Number.isSafeInteger(uid) && uid < meta.oldestSyncedUid).sort((a, b) => a - b)
+        : [];
+      const batchUids = olderUids.slice(-SYNC_BACKFILL_ENVELOPES_LIMIT);
+      const items = [];
+      if (batchUids.length) {
+        for await (const message of c.fetch(batchUids, messageEnvelope, { uid: true })) {
+          if (Number.isSafeInteger(message.uid)) items.push(mapEnvelopeMessage(message));
+        }
+      }
+      return { total: c.mailbox.exists, items, fullySynced: olderUids.length <= SYNC_BACKFILL_ENVELOPES_LIMIT };
+    } finally {
+      lock.release();
+    }
+  }, { retry: true });
+
+  if (fetched.items.length) {
+    await safeDb('backfillEnvelopesUpsert', () => db.upsertEnvelopes(cacheId, folder, meta.uidValidity, fetched.items));
+  }
+  let oldestSyncedUid = meta.oldestSyncedUid;
+  for (const item of fetched.items) {
+    if (oldestSyncedUid === null || item.uid < oldestSyncedUid) oldestSyncedUid = item.uid;
+  }
+  await safeDb('backfillEnvelopesMeta', () => db.updateFolderMeta(cacheId, folder, {
+    uidValidity: meta.uidValidity,
+    total: fetched.total,
+    oldestSyncedUid,
+    fullySynced: fetched.fullySynced,
+    syncedAt: meta.syncedAt || new Date(),
+  }));
+  return { backfilledCount: fetched.items.length, fullySynced: fetched.fullySynced };
+}
+
+async function syncBodiesBatch(rawFolder, uidValidity, limit = SYNC_BODY_BATCH_SIZE) {
+  const folder = folderKey(rawFolder);
+  if (!useDb() || !uidValidity) return { syncedBodies: 0, remainingBodies: 0 };
+  const uids = await safeDb('getUncachedBodyUids', () => db.getUncachedBodyUids(cacheId, folder, uidValidity, limit));
+  if (!Array.isArray(uids) || !uids.length) {
+    return { syncedBodies: 0, remainingBodies: 0 };
+  }
+
+  const startedAt = Date.now();
+  const { rawItems, skippedUids } = await withImap(async c => {
+    const lock = await c.getMailboxLock(folder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+    try {
+      checkUidValidity(c.mailbox, uidValidity);
+      const fetched = [];
+      for await (const msg of c.fetch(uids, {
+        uid: true,
+        source: { start: 0, maxLength: messagePreviewBytes },
+        size: true,
+        envelope: true,
+        bodyStructure: true,
+      }, { uid: true })) {
+        fetched.push(msg);
+      }
+      const items = [];
+      const skipped = [];
+      const seenUids = new Set();
+      let budgetExceeded = false;
+      for (const msg of fetched) {
+        if (!Number.isSafeInteger(msg.uid)) continue;
+        seenUids.add(msg.uid);
+        if (Date.now() - startedAt >= SYNC_BODY_BUDGET_MS) {
+          budgetExceeded = true;
+          break;
+        }
+        const content = await readMessageContent(c, msg.uid, msg, { allowFullFallback: false });
+        if (content?.source) items.push({ uid: msg.uid, content });
+        else skipped.push(msg.uid);
+      }
+      if (!budgetExceeded) {
+        for (const uid of uids) {
+          if (!seenUids.has(uid)) skipped.push(uid);
+        }
+      }
+      return { rawItems: items, skippedUids: skipped };
+    } finally {
+      lock.release();
+    }
+  }, { retry: true });
+
+  let syncedBodies = 0;
+  for (const { uid, content } of rawItems) {
+    const parsed = await parseSanitizedMessage(content);
+    const saved = await safeDb('saveSyncedBody', () =>
+      db.saveMessageBody(cacheId, folder, uidValidity, uid, parsed, { seen: false }),
+    );
+    if (saved) syncedBodies++;
+    else skippedUids.push(uid);
+  }
+  if (skippedUids.length) {
+    await safeDb('markBodiesAttempted', () => db.markBodiesAttempted(cacheId, folder, uidValidity, skippedUids));
+  }
+  const remainingBodies = (await safeDb('countUncachedBodies', () => db.countUncachedBodies(cacheId, folder, uidValidity))) ?? 0;
+  return { syncedBodies, remainingBodies };
 }
 
 app.get('/api/folders', wrap(async req => {
@@ -768,6 +895,9 @@ app.get('/api/list', wrap(async req => {
         const total = dbResult.total !== null ? dbResult.total : meta.total;
         const canFetchOlderFromImap = !hasFilter && !meta.fullySynced && dbResult.items.length > 0;
         const nextBefore = dbResult.nextBefore ?? (canFetchOlderFromImap ? dbResult.items[dbResult.items.length - 1].uid : null);
+        const uncachedBodies = !hasFilter
+          ? ((await safeDb('countUncachedBodies', () => db.countUncachedBodies(cacheId, normalizedFolder, meta.uidValidity))) ?? 0)
+          : 0;
         return {
           total,
           uidValidity: meta.uidValidity,
@@ -775,6 +905,8 @@ app.get('/api/list', wrap(async req => {
           items: dbResult.items,
           source: 'db',
           syncedAt: meta.syncedAt,
+          fullySynced: meta.fullySynced,
+          uncachedBodies,
         };
       }
     }
@@ -791,9 +923,6 @@ app.get('/api/list', wrap(async req => {
   }
   return imapList;
 }));
-
-const PREFETCH_MAX_UIDS = 5;
-const PREFETCH_MAX_TOTAL_BYTES = 1_500_000;
 
 function detachableParts(structure) {
   if (structure?.type !== 'multipart/mixed' || !structure.childNodes || structure.childNodes.length < 2) return null;
@@ -855,35 +984,63 @@ async function parseSanitizedMessage(content) {
 }
 
 app.get('/api/message', wrap(async req => {
-  const folder = typeof req.query.folder === 'string' ? req.query.folder.trim() : '';
-  const uid = parseUid(req.query.uid);
-  if (!folder) throw new Error('Thư mục không hợp lệ');
-  if (!uid) throw new Error('UID không hợp lệ');
-  const normalizedFolder = folderKey(folder);
+  const dbId = parseDbId(req.query.id);
+  if (req.query.id !== undefined && !dbId) throw new Error('ID thư không hợp lệ');
 
-  if (useDb()) {
-    const effectiveValidity = req.query.uidValidity ||
-      (await safeDb('getFolderMeta', () => db.getFolderMeta(cacheId, normalizedFolder)))?.uidValidity;
-    if (effectiveValidity) {
-      const cached = await safeDb('getMessageBody', () => db.getMessageBody(cacheId, normalizedFolder, effectiveValidity, uid));
-      if (cached) {
-        if (!cached.seen) {
-          await safeDb('markSeenOnCacheHit', () => db.markSeen(cacheId, normalizedFolder, effectiveValidity, uid));
+  let normalizedFolder = '';
+  let uid = null;
+  let expectedValidity = req.query.uidValidity;
+
+  if (dbId && useDb()) {
+    const row = await safeDb('getMessageById', () => db.getMessageById(cacheId, dbId));
+    if (!row) {
+      const error = new Error('Message not found');
+      error.code = 'MESSAGE_NOT_FOUND';
+      throw error;
+    }
+    if (row.bodyCached && row.message) {
+      if (!row.seen) {
+        await safeDb('markSeenOnCacheHit', () => db.markSeen(cacheId, row.folder, row.uidValidity, row.uid));
+      }
+      return {
+        ...row.message,
+        ...(row.seen ? {} : { needsImapSeen: true }),
+      };
+    }
+    normalizedFolder = folderKey(row.folder);
+    uid = row.uid;
+    expectedValidity = row.uidValidity;
+  } else {
+    const folder = typeof req.query.folder === 'string' ? req.query.folder.trim() : '';
+    uid = parseUid(req.query.uid);
+    if (!folder) throw new Error('Thư mục không hợp lệ');
+    if (!uid) throw new Error('UID không hợp lệ');
+    normalizedFolder = folderKey(folder);
+
+    if (useDb()) {
+      const effectiveValidity = expectedValidity ||
+        (await safeDb('getFolderMeta', () => db.getFolderMeta(cacheId, normalizedFolder)))?.uidValidity;
+      if (effectiveValidity) {
+        const cached = await safeDb('getMessageBody', () => db.getMessageBody(cacheId, normalizedFolder, effectiveValidity, uid));
+        if (cached) {
+          if (!cached.seen) {
+            await safeDb('markSeenOnCacheHit', () => db.markSeen(cacheId, normalizedFolder, effectiveValidity, uid));
+          }
+          return {
+            ...cached.message,
+            ...(cached.seen ? {} : { needsImapSeen: true }),
+          };
         }
-        return {
-          ...cached.message,
-          ...(cached.seen ? {} : { needsImapSeen: true }),
-        };
       }
     }
   }
 
-  let resolvedUidValidity = req.query.uidValidity || null;
+  let resolvedUidValidity = expectedValidity || null;
   const content = await withImap(async c => {
     let fetchedContent;
     const lock = await c.getMailboxLock(normalizedFolder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
     try {
-      resolvedUidValidity = checkUidValidity(c.mailbox, req.query.uidValidity);
+      resolvedUidValidity = checkUidValidity(c.mailbox, expectedValidity);
       const msg = await c.fetchOne(uid, {
         source: { start: 0, maxLength: messagePreviewBytes },
         size: true,
@@ -909,82 +1066,6 @@ app.get('/api/message', wrap(async req => {
     await safeDb('saveMessageBody', () => db.saveMessageBody(cacheId, normalizedFolder, resolvedUidValidity, uid, parsed, { seen: true }));
   }
   return parsed;
-}));
-
-app.post('/api/prefetch', wrap(async req => {
-  const folder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : '';
-  if (!folder) throw new Error('Thư mục không hợp lệ');
-  const rawUids = req.body?.uids;
-  if (!Array.isArray(rawUids) || !rawUids.length || rawUids.length > PREFETCH_MAX_UIDS) {
-    throw new Error('Danh sách UID không hợp lệ');
-  }
-  const uids = [];
-  const seen = new Set();
-  for (const raw of rawUids) {
-    const uid = parseUid(raw);
-    if (!uid) throw new Error('UID không hợp lệ');
-    if (!seen.has(uid)) {
-      seen.add(uid);
-      uids.push(uid);
-    }
-  }
-  const normalizedFolder = folderKey(folder);
-  const messages = {};
-  let missingUids = uids;
-  let resolvedUidValidity = req.body?.uidValidity || null;
-
-  if (useDb() && resolvedUidValidity) {
-    const dbCached = await safeDb('getCachedBodiesBatch', () =>
-      db.getCachedBodiesBatch(cacheId, normalizedFolder, resolvedUidValidity, uids),
-    );
-    if (dbCached) {
-      Object.assign(messages, dbCached);
-      missingUids = uids.filter(uid => !messages[String(uid)]);
-    }
-  }
-
-  if (!missingUids.length) {
-    return { messages };
-  }
-
-  const rawItems = await withImap(async c => {
-    const lock = await c.getMailboxLock(normalizedFolder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
-    try {
-      resolvedUidValidity = checkUidValidity(c.mailbox, req.body?.uidValidity);
-      const fetched = [];
-      for await (const msg of c.fetch(missingUids, {
-        uid: true,
-        source: { start: 0, maxLength: messagePreviewBytes },
-        size: true,
-        envelope: true,
-        bodyStructure: true,
-      }, { uid: true })) {
-        fetched.push(msg);
-      }
-      const items = [];
-      for (const msg of fetched) {
-        if (!Number.isSafeInteger(msg.uid)) continue;
-        const content = await readMessageContent(c, msg.uid, msg, { allowFullFallback: false });
-        if (content?.source) items.push({ uid: msg.uid, content });
-      }
-      return items;
-    } finally {
-      lock.release();
-    }
-  }, { retry: true });
-
-  let totalBytes = 0;
-  for (const { uid, content } of rawItems) {
-    const parsed = await parseSanitizedMessage(content);
-    const size = (parsed.html?.length || 0) + (parsed.text?.length || 0);
-    if (Object.keys(messages).length > 0 && totalBytes + size > PREFETCH_MAX_TOTAL_BYTES) break;
-    totalBytes += size;
-    messages[String(uid)] = parsed;
-    if (useDb() && resolvedUidValidity) {
-      await safeDb('savePrefetchedBody', () => db.saveMessageBody(cacheId, normalizedFolder, resolvedUidValidity, uid, parsed, { seen: false }));
-    }
-  }
-  return { messages };
 }));
 
 app.post('/api/seen', wrap(async req => {
@@ -1013,8 +1094,49 @@ app.post('/api/sync', wrap(async req => {
   const rawFolder = typeof req.body?.folder === 'string' && req.body.folder.trim()
     ? req.body.folder.trim() : 'INBOX';
   if (!useDb()) return { ok: true, synced: false };
-  const result = await syncFolderFromImap(rawFolder);
-  return { ok: true, synced: true, ...result };
+  const normalizedFolder = folderKey(rawFolder);
+  const backfillEnvelopes = Boolean(req.body?.backfillEnvelopes);
+  const syncBodies = Boolean(req.body?.syncBodies);
+  const skipDelta = Boolean(req.body?.skipDelta);
+
+  let meta = await safeDb('getFolderMetaForSync', () => db.getFolderMeta(cacheId, normalizedFolder));
+  let result = null;
+  if (!skipDelta || !meta?.syncedAt) {
+    result = await syncFolderFromImap(rawFolder);
+    meta = await safeDb('getFolderMetaAfterDelta', () => db.getFolderMeta(cacheId, normalizedFolder));
+  } else {
+    result = {
+      uidValidity: meta.uidValidity,
+      total: meta.total,
+      changed: false,
+      syncedAt: meta.syncedAt,
+      fullySynced: meta.fullySynced,
+    };
+  }
+
+  let fullySynced = Boolean(meta?.fullySynced);
+  if (backfillEnvelopes && meta?.uidValidity && !fullySynced) {
+    const bf = await backfillOlderEnvelopes(rawFolder, meta);
+    fullySynced = bf.fullySynced;
+    if (bf.backfilledCount > 0) result.changed = true;
+  }
+
+  let syncedBodies = 0;
+  let remainingBodies = 0;
+  if (syncBodies && meta?.uidValidity) {
+    const bodyRes = await syncBodiesBatch(rawFolder, meta.uidValidity, SYNC_BODY_BATCH_SIZE);
+    syncedBodies = bodyRes.syncedBodies;
+    remainingBodies = bodyRes.remainingBodies;
+  }
+
+  return {
+    ok: true,
+    synced: true,
+    ...result,
+    fullySynced,
+    syncedBodies,
+    remainingBodies,
+  };
 }));
 
 app.post('/api/delete', wrap(async req => {

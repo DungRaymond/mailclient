@@ -204,11 +204,11 @@ const messageBodyCache = new Map();
 const idbName = 'gaia-mail-bodies-v1';
 const idbStore = 'messages';
 const idbBodyLimit = 100;
-const prefetchBatchSize = 3;
-const prefetchDelay = 1_200;
+const backfillDelay = 1_500;
 let bodyDbPromise = null;
-let prefetchTimer = null;
-let prefetchAbort = null;
+let backfillTimer = null;
+let backfillAbort = null;
+let backfillActive = false;
 const bgSyncInFlight = new Set();
 const sentFolderNames = new Set(['sent', 'sent mail', 'sent items', 'sent messages', 'đã gửi', 'da gui']);
 const isSentFolder = name => {
@@ -448,64 +448,67 @@ async function idbClearCache(cacheId) {
   });
 }
 
-function cancelPrefetch() {
-  if (prefetchTimer) {
-    clearTimeout(prefetchTimer);
-    prefetchTimer = null;
+function cancelBackfill() {
+  if (backfillTimer) {
+    clearTimeout(backfillTimer);
+    backfillTimer = null;
   }
-  prefetchAbort?.abort();
-  prefetchAbort = null;
+  backfillAbort?.abort();
+  backfillAbort = null;
 }
 
-function schedulePrefetch() {
-  cancelPrefetch();
-  if (!currentCacheId || !activeList?.uidValidity || !activeList.items.length) return;
-  const targetFolder = activeList.folder;
-  const uidValidity = activeList.uidValidity;
-  prefetchTimer = setTimeout(() => {
-    prefetchTimer = null;
-    runPrefetch(targetFolder, uidValidity);
-  }, prefetchDelay);
+function scheduleBackfill(targetFolder, delayMs = backfillDelay) {
+  if (backfillTimer) {
+    clearTimeout(backfillTimer);
+    backfillTimer = null;
+  }
+  if (!currentCacheId || !targetFolder || folder !== targetFolder ||
+      dateFilter !== noDateFilter || searchFilter !== noSearchFilter ||
+      backfillActive || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) return;
+  backfillTimer = setTimeout(() => {
+    backfillTimer = null;
+    runBackfill(targetFolder);
+  }, delayMs);
 }
 
-async function runPrefetch(targetFolder, uidValidity) {
+async function runBackfill(targetFolder) {
   const generation = authGeneration;
-  if (!currentCacheId || sendPending || listBusy ||
-      folder !== targetFolder || activeList?.uidValidity !== uidValidity) return;
-  const candidates = activeList.items.slice(0, prefetchBatchSize);
-  const missing = [];
-  for (const item of candidates) {
-    const l1Key = messageBodyCacheKey(targetFolder, uidValidity, item.uid);
-    if (messageBodyCache.has(l1Key)) continue;
-    const l2Key = idbBodyKey(currentCacheId, targetFolder, uidValidity, item.uid);
-    const l2 = await idbGetBody(l2Key);
-    if (generation !== authGeneration || folder !== targetFolder || activeList?.uidValidity !== uidValidity) return;
-    if (l2) {
-      rememberMessageBody(l1Key, l2);
-    } else {
-      missing.push(item.uid);
-    }
-  }
-  if (!missing.length) return;
-  if (generation !== authGeneration || sendPending || listBusy ||
-      folder !== targetFolder || activeList?.uidValidity !== uidValidity) return;
+  if (!currentCacheId || sendPending || listBusy || backfillActive ||
+      folder !== targetFolder || dateFilter !== noDateFilter || searchFilter !== noSearchFilter ||
+      (typeof document !== 'undefined' && document.visibilityState !== 'visible')) return;
   const controller = new AbortController();
-  prefetchAbort = controller;
+  backfillAbort = controller;
+  backfillActive = true;
+  let nextDelay = null;
   try {
-    const result = await api('prefetch', { folder: targetFolder, uidValidity, uids: missing }, controller.signal);
+    const res = await api('sync', {
+      folder: targetFolder,
+      backfillEnvelopes: true,
+      syncBodies: true,
+      skipDelta: true,
+    }, controller.signal);
     if (generation !== authGeneration || controller.signal.aborted) return;
-    const entries = Object.entries(result?.messages || {});
-    for (const [uidStr, message] of entries) {
-      const uid = Number(uidStr);
-      if (!Number.isSafeInteger(uid)) continue;
-      const l1Key = messageBodyCacheKey(targetFolder, uidValidity, uid);
-      rememberMessageBody(l1Key, message);
-      const l2Key = idbBodyKey(currentCacheId, targetFolder, uidValidity, uid);
-      await idbPutBody({ key: l2Key, cacheId: currentCacheId, folder: targetFolder, message });
+    if (res?.synced) {
+      const stillNeeds = !res.fullySynced || res.remainingBodies > 0;
+      if (activeList && activeList.folder === targetFolder) {
+        activeList.needsBackfill = stillNeeds;
+        if (typeof res.total === 'number') {
+          activeList.total = Math.max(activeList.total, res.total);
+          updateListControls();
+        }
+      }
+      if (stillNeeds) nextDelay = backfillDelay;
     }
-  } catch { /* prefetch is best-effort */ }
-  finally {
-    if (prefetchAbort === controller) prefetchAbort = null;
+  } catch (error) {
+    if (error?.name !== 'AbortError' && generation === authGeneration && folder === targetFolder) {
+      nextDelay = 15_000;
+    }
+  } finally {
+    backfillActive = false;
+    if (backfillAbort === controller) backfillAbort = null;
+    if (nextDelay !== null && generation === authGeneration && folder === targetFolder) {
+      scheduleBackfill(targetFolder, nextDelay);
+    }
   }
 }
 
@@ -917,7 +920,7 @@ function expireLogin(message = '') {
   messageRequest++;
   listAbort?.abort();
   messageAbort?.abort();
-  cancelPrefetch();
+  cancelBackfill();
   clearPendingRetryTimer();
   if (transientNoticeTimer) {
     clearTimeout(transientNoticeTimer);
@@ -1002,6 +1005,7 @@ function showList() {
   if (messageAbort) messageAbort.abort();
   messageRequest++;
   $('#app').classList.remove('reading', 'folders-open');
+  if (activeList?.needsBackfill && activeList.folder === folder) scheduleBackfill(folder, 1_500);
   focusListOrToggle();
 }
 
@@ -1095,7 +1099,6 @@ function renderList(result, savedAt = Date.now()) {
     : '<p class="meta" style="padding:22px">Không tìm thấy thư phù hợp.</p>';
   if (focused) body.querySelector(`[data-u="${focused}"]`)?.focus({ preventScroll: true });
   updateListControls();
-  schedulePrefetch();
 }
 
 function validListSnapshot(entry) {
@@ -1103,6 +1106,7 @@ function validListSnapshot(entry) {
   return Number.isSafeInteger(result?.total) && typeof result.uidValidity === 'string' &&
     (result.nextBefore === null || Number.isSafeInteger(result.nextBefore)) &&
     Array.isArray(result.items) && result.items.length <= cachedMessageLimit && result.items.every(item =>
+      (item.id === undefined || Number.isSafeInteger(item.id)) &&
       Number.isSafeInteger(item?.uid) && typeof item.from === 'string' &&
       (item.to === undefined || typeof item.to === 'string') &&
       (!item.date || Number.isFinite(new Date(item.date).getTime())));
@@ -1168,7 +1172,7 @@ async function load(refresh = false, { allowBgSync = true } = {}) {
   const useDeviceCache = filter === noDateFilter && search === noSearchFilter;
   const key = listCacheKey(targetFolder);
   listAbort?.abort();
-  cancelPrefetch();
+  cancelBackfill();
   const controller = new AbortController();
   listAbort = controller;
   let timedOut = false;
@@ -1209,9 +1213,13 @@ async function load(refresh = false, { allowBgSync = true } = {}) {
     $('#list-status').textContent = '';
     renderList(list);
     if (result.source === 'db' && allowBgSync && !refresh && useDeviceCache) {
+      if (activeList) activeList.needsBackfill = Boolean(!result.fullySynced || result.uncachedBodies > 0);
       const syncAge = result.syncedAt ? Date.now() - Date.parse(result.syncedAt) : Infinity;
       if (!Number.isFinite(syncAge) || syncAge >= listMaxAge) {
         syncFolderInBackground(targetFolder);
+      }
+      if (activeList?.needsBackfill) {
+        scheduleBackfill(targetFolder, 800);
       }
     }
   } catch (error) {
@@ -1242,7 +1250,7 @@ async function loadOlder() {
   query.set('before', current.nextBefore);
   if (current.uidValidity) query.set('uidValidity', current.uidValidity);
   listAbort?.abort();
-  cancelPrefetch();
+  cancelBackfill();
   const controller = new AbortController();
   listAbort = controller;
   let timedOut = false;
@@ -1377,7 +1385,7 @@ async function openMessage(selectedUid) {
   const selectedFolder = folder;
   const uidValidity = activeList?.uidValidity;
   if (deletingMessage?.folder === selectedFolder && deletingMessage.uid === selectedUid) return;
-  cancelPrefetch();
+  cancelBackfill();
   const request = ++messageRequest;
   cur = null;
   if (messageAbort) messageAbort.abort();
@@ -1429,9 +1437,16 @@ async function openMessage(selectedUid) {
     }
   }
   try {
-    const query = new URLSearchParams({ folder: selectedFolder, uid: selectedUid });
-    if (uidValidity) query.set('uidValidity', uidValidity);
-    const rawMessage = await api(`message?${query}`, null, controller.signal);
+    const dbId = previewRow?.id;
+    let messageUrl;
+    if (Number.isSafeInteger(dbId) && dbId > 0) {
+      messageUrl = `message?id=${encodeURIComponent(dbId)}`;
+    } else {
+      const query = new URLSearchParams({ folder: selectedFolder, uid: selectedUid });
+      if (uidValidity) query.set('uidValidity', uidValidity);
+      messageUrl = `message?${query}`;
+    }
+    const rawMessage = await api(messageUrl, null, controller.signal);
     if (request !== messageRequest || generation !== authGeneration || selectedFolder !== folder) return;
     if (uidValidity && activeList?.uidValidity !== uidValidity) {
       $('#read .reader-state').textContent = 'Hộp thư đã thay đổi. Hãy chọn lại thư.';
@@ -1464,6 +1479,9 @@ async function openMessage(selectedUid) {
     }
   } finally {
     clearTimeout(timeout);
+    if (request === messageRequest && generation === authGeneration && folder === selectedFolder && activeList?.needsBackfill) {
+      scheduleBackfill(selectedFolder, 2_000);
+    }
   }
 }
 
@@ -1735,7 +1753,7 @@ $('#cf').onsubmit = async event => {
   event.preventDefault();
   if (sendPending) return;
   sendPending = true;
-  cancelPrefetch();
+  cancelBackfill();
   const generation = authGeneration;
   setBusy($('#send-btn'), true);
   setBusy($('#cc'), true);
@@ -1787,7 +1805,10 @@ window.addEventListener('online', () => {
   if (currentCacheId) flushPendingSent(false);
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && currentCacheId) flushPendingSent(false);
+  if (document.visibilityState === 'visible' && currentCacheId) {
+    flushPendingSent(false);
+    if (activeList?.needsBackfill && activeList.folder === folder) scheduleBackfill(folder, 1_500);
+  }
 });
 window.addEventListener('storage', event => {
   if (pendingSentKey && event.key === pendingSentKey) mergePendingFromStorage();

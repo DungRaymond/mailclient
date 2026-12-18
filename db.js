@@ -31,6 +31,7 @@ async function ensureSchema() {
       `);
       await sql.query(`
         CREATE TABLE IF NOT EXISTS mail_messages (
+          id BIGSERIAL,
           account_id TEXT NOT NULL,
           folder TEXT NOT NULL,
           uid_validity TEXT NOT NULL,
@@ -41,6 +42,7 @@ async function ensureSchema() {
           subject TEXT NOT NULL DEFAULT '',
           sent_at TIMESTAMPTZ,
           body_cached BOOLEAN NOT NULL DEFAULT FALSE,
+          body_attempted BOOLEAN NOT NULL DEFAULT FALSE,
           html TEXT,
           text_body TEXT,
           attachments JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -49,12 +51,29 @@ async function ensureSchema() {
         )
       `);
       await sql.query(`
+        ALTER TABLE mail_messages
+        ADD COLUMN IF NOT EXISTS body_attempted BOOLEAN NOT NULL DEFAULT FALSE
+      `);
+      await sql.query(`
+        ALTER TABLE mail_messages
+        ADD COLUMN IF NOT EXISTS id BIGSERIAL
+      `);
+      await sql.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_mail_messages_id
+        ON mail_messages (id)
+      `);
+      await sql.query(`
         CREATE INDEX IF NOT EXISTS idx_mail_messages_folder_uid
         ON mail_messages (account_id, folder, uid_validity, uid DESC)
       `);
       await sql.query(`
         CREATE INDEX IF NOT EXISTS idx_mail_messages_folder_sent_at
         ON mail_messages (account_id, folder, uid_validity, sent_at DESC)
+      `);
+      await sql.query(`
+        CREATE INDEX IF NOT EXISTS idx_mail_messages_uncached
+        ON mail_messages (account_id, folder, uid_validity, uid DESC)
+        WHERE body_cached = FALSE AND body_attempted = FALSE
       `);
       return true;
     })().catch(error => {
@@ -288,7 +307,7 @@ async function queryList(accountId, folder, { uidValidity, pageSize, before, dat
   listParams.push(pageSize + 1);
 
   const rows = await sql.query(
-    `SELECT uid, seen, from_addr, to_addr, subject, sent_at
+    `SELECT id, uid, seen, from_addr, to_addr, subject, sent_at
      FROM mail_messages
      WHERE ${listWhere.join(' AND ')}
      ORDER BY uid DESC
@@ -299,6 +318,7 @@ async function queryList(accountId, folder, { uidValidity, pageSize, before, dat
   const hasMoreInDb = rows.length > pageSize;
   const pageRows = hasMoreInDb ? rows.slice(0, pageSize) : rows;
   const items = pageRows.map(row => ({
+    ...(row.id != null ? { id: Number(row.id) } : {}),
     uid: Number(row.uid),
     seen: Boolean(row.seen),
     from: row.from_addr || '',
@@ -345,19 +365,27 @@ async function getMessageBody(accountId, folder, uidValidity, uid) {
   };
 }
 
-async function getCachedBodiesBatch(accountId, folder, uidValidity, uids) {
-  if (!sql || !accountId || !folder || !uidValidity || !uids?.length) return {};
+async function getMessageById(accountId, id) {
+  if (!sql || !accountId || !id) return null;
   await ensureSchema();
   const rows = await sql.query(
-    `SELECT uid, from_addr, to_addr, subject, sent_at, html, text_body, attachments
+    `SELECT id, folder, uid_validity, uid, seen, from_addr, to_addr, subject, sent_at,
+            body_cached, html, text_body, attachments
      FROM mail_messages
-     WHERE account_id = $1 AND folder = $2 AND uid_validity = $3
-       AND uid = ANY($4::bigint[]) AND body_cached = TRUE`,
-    [accountId, folder, uidValidity, uids],
+     WHERE id = $1 AND account_id = $2`,
+    [id, accountId],
   );
-  const map = {};
-  for (const row of rows) {
-    map[String(Number(row.uid))] = {
+  if (!rows.length) return null;
+  const row = rows[0];
+  const bodyCached = Boolean(row.body_cached);
+  return {
+    id: Number(row.id),
+    folder: row.folder,
+    uidValidity: row.uid_validity,
+    uid: Number(row.uid),
+    seen: Boolean(row.seen),
+    bodyCached,
+    message: bodyCached ? {
       from: row.from_addr || '',
       to: row.to_addr || '',
       subject: row.subject || '',
@@ -365,9 +393,8 @@ async function getCachedBodiesBatch(accountId, folder, uidValidity, uids) {
       html: row.html ?? null,
       text: row.text_body || '',
       attachments: Array.isArray(row.attachments) ? row.attachments : [],
-    };
-  }
-  return map;
+    } : null,
+  };
 }
 
 async function saveMessageBody(accountId, folder, uidValidity, uid, message, { seen = false } = {}) {
@@ -380,8 +407,8 @@ async function saveMessageBody(accountId, folder, uidValidity, uid, message, { s
     `INSERT INTO mail_messages (
        account_id, folder, uid_validity, uid, seen,
        from_addr, to_addr, subject, sent_at,
-       body_cached, html, text_body, attachments, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, $10, $11, $12::jsonb, NOW())
+       body_cached, body_attempted, html, text_body, attachments, updated_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, TRUE, $10, $11, $12::jsonb, NOW())
      ON CONFLICT (account_id, folder, uid_validity, uid) DO UPDATE SET
        seen = mail_messages.seen OR EXCLUDED.seen,
        from_addr = EXCLUDED.from_addr,
@@ -389,6 +416,7 @@ async function saveMessageBody(accountId, folder, uidValidity, uid, message, { s
        subject = EXCLUDED.subject,
        sent_at = EXCLUDED.sent_at,
        body_cached = TRUE,
+       body_attempted = TRUE,
        html = EXCLUDED.html,
        text_body = EXCLUDED.text_body,
        attachments = EXCLUDED.attachments,
@@ -435,6 +463,43 @@ async function deleteMessage(accountId, folder, uidValidity, uid) {
   }
 }
 
+async function getUncachedBodyUids(accountId, folder, uidValidity, limit = 8) {
+  if (!sql || !accountId || !folder || !uidValidity) return [];
+  await ensureSchema();
+  const rows = await sql.query(
+    `SELECT uid FROM mail_messages
+     WHERE account_id = $1 AND folder = $2 AND uid_validity = $3
+       AND body_cached = FALSE AND body_attempted = FALSE
+     ORDER BY uid DESC
+     LIMIT $4`,
+    [accountId, folder, uidValidity, limit],
+  );
+  return rows.map(row => Number(row.uid));
+}
+
+async function countUncachedBodies(accountId, folder, uidValidity) {
+  if (!sql || !accountId || !folder || !uidValidity) return 0;
+  await ensureSchema();
+  const rows = await sql.query(
+    `SELECT COUNT(*)::int AS total FROM mail_messages
+     WHERE account_id = $1 AND folder = $2 AND uid_validity = $3
+       AND body_cached = FALSE AND body_attempted = FALSE`,
+    [accountId, folder, uidValidity],
+  );
+  return Number(rows[0]?.total) || 0;
+}
+
+async function markBodiesAttempted(accountId, folder, uidValidity, uids) {
+  if (!sql || !accountId || !folder || !uidValidity || !uids?.length) return;
+  await ensureSchema();
+  await sql.query(
+    `UPDATE mail_messages SET body_attempted = TRUE, updated_at = NOW()
+     WHERE account_id = $1 AND folder = $2 AND uid_validity = $3
+       AND uid = ANY($4::bigint[])`,
+    [accountId, folder, uidValidity, uids],
+  );
+}
+
 module.exports = {
   isEnabled,
   ensureSchema,
@@ -449,8 +514,11 @@ module.exports = {
   reconcileRecentWindow,
   queryList,
   getMessageBody,
-  getCachedBodiesBatch,
+  getMessageById,
   saveMessageBody,
+  getUncachedBodyUids,
+  countUncachedBodies,
+  markBodiesAttempted,
   markSeen,
   deleteMessage,
 };

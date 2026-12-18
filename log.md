@@ -63,6 +63,8 @@
 ### Tích hợp Neon Postgres Mirror & Delta-Sync (2026-12-18)
 - **Tầng DB (`db.js`, `@neondatabase/serverless`):** Thêm 2 bảng `mail_folders` và `mail_messages` (tự tạo qua `ensureSchema()`), hỗ trợ đọc danh sách, tìm kiếm `ILIKE`, đọc/ghi nội dung HTML đã làm sạch (`<= 1 MB`/thư), cập nhật cờ `\Seen`, xóa thư và đối chiếu cửa sổ gần nhất (`reconcileRecentWindow`).
 - **Tích hợp `server.js` & `index.html`:** `/api/folders`, `/api/list`, `/api/message` và `/api/prefetch` ưu tiên đọc từ Neon (không chờ IMAP); thêm `POST /api/sync` để client đồng bộ tăng dần ở nền khi dữ liệu cũ hơn `60s` (`listMaxAge`), đồng thời giữ nguyên fallback sang IMAP nếu DB chưa cấu hình hoặc lỗi tạm thời.
+- **Backfill tự động toàn bộ thư cũ & nội dung (`db.js`, `server.js`, `index.html`):** Thêm cột `body_attempted` (tự `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`), `backfillOlderEnvelopes` (`200` thư/lô) và `syncBodiesBatch` (`8` thư/lô với ngân sách `4s`). Trình duyệt tự động lặp `POST /api/sync` ở nền (hủy ngay khi người dùng bấm mở thư/tải danh sách) cho tới khi toàn bộ thư cũ và nội dung hợp lệ đều nằm trên Neon.
+- **Đọc thư trực tiếp theo `id` trên Neon & bỏ `POST /api/prefetch` (`db.js`, `server.js`, `index.html`):** Thêm cột `id BIGSERIAL` (kèm `UNIQUE INDEX`) cho `mail_messages`, trả kèm `id` trong `GET /api/list`, đổi client sang gọi `GET /api/message?id=<id>` (1 câu SQL trên Neon, tự fallback IMAP 1 lần nếu `body_cached = FALSE`), và gỡ bỏ `POST /api/prefetch` để không tranh chấp khóa IMAP với thao tác người dùng và backfill.
 
 ---
 

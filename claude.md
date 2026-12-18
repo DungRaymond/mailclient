@@ -54,16 +54,16 @@
   - `keepCachedOlder` giữ lại các trang thư cũ đã phân trang ngay cả khi `total` tăng lên do có thư mới ở đầu danh sách (`delta >= 0`).
   - Tìm kiếm & lọc (`/api/list`): hỗ trợ `account` (IMAP `OR FROM <account> TO <account>`), `subject` (`SUBJECT`), và lọc ngày (`dateFrom`/`dateTo`); khi đang lọc hoặc tìm kiếm, **không** ghi đè cache danh sách thư mục vào `localStorage`.
 - **Lớp mirror & delta-sync trên Neon Postgres (`db.js`):**
-  - Khi có `DATABASE_URL` / `POSTGRES_URL`, `db.js` tự khởi tạo 2 bảng `mail_folders` và `mail_messages` (idempotent qua `ensureSchema()`) và dùng `sql.query(text, params)` với `@neondatabase/serverless`.
-  - Mọi truy vấn `/api/folders`, `/api/list`, `/api/message`, `/api/prefetch` đọc từ Neon trước; nếu DB lỗi hoặc chưa cấu hình biến môi trường, `safeDb()` ghi log an toàn và tự fallback sang IMAP trực tiếp.
+  - Khi có `DATABASE_URL` / `POSTGRES_URL`, `db.js` tự khởi tạo 2 bảng `mail_folders` và `mail_messages` (idempotent qua `ensureSchema()`, có cột `id BIGSERIAL` duy nhất kèm `UNIQUE INDEX` và `PRIMARY KEY (account_id, folder, uid_validity, uid)`) và dùng `sql.query(text, params)` với `@neondatabase/serverless`.
+  - Mọi truy vấn `/api/folders`, `/api/list`, `/api/message` đọc từ Neon trước; `GET /api/list` trả kèm `id` của từng dòng và `GET /api/message?id=<id>` truy vấn thẳng 1 câu SQL theo `id` (tự fallback kéo 1 lần từ IMAP theo `folder`/`uid` của dòng đó nếu `body_cached = FALSE`). Nếu DB lỗi hoặc chưa cấu hình biến môi trường, `safeDb()` ghi log an toàn và tự fallback sang IMAP trực tiếp.
   - `upsertEnvelopes` tuyệt đối **không** ghi đè `body_cached`, `html`, `text_body`, `attachments` đã cache; `saveMessageBody` giới hạn kích thước nội dung lưu DB ở `MAX_DB_BODY_BYTES` (`1_000_000`).
   - Luôn nhả `getMailboxLock` IMAP trước khi ghi vào Neon. Khi `syncFolderFromImap` chạy delta-sync (`uid > maxUid`), luôn lọc lại `uid > maxUid` sau `c.search` (do đặc thù RFC 3501) và đối chiếu cửa sổ `SYNC_RECENT_WINDOW` (`60` thư gần nhất) để dọn thư đã xóa và đồng bộ cờ `\Seen`.
   - `POST /api/sync` đồng bộ tăng dần ở nền khi client nhận `source: 'db'` có `syncedAt` cũ hơn `listMaxAge` (`60s`); bấm Làm mới (`refresh=1`) ép đồng bộ trực tiếp từ IMAP.
-- **Cache nội dung thư 2 tầng (L1 RAM + L2 IndexedDB) & Tải trước (`prefetch`):**
+  - **Backfill tự động ở nền (`backfillOlderEnvelopes` + `syncBodiesBatch`):** Khi người dùng đang mở app ở chế độ mặc định (không lọc/tìm), client tự lặp `POST /api/sync` `{ backfillEnvelopes: true, syncBodies: true, skipDelta: true }` mỗi `1.5s` để kéo dần toàn bộ thư cũ (`200` envelope/lô) và nội dung thư (`8` thư/lô, ưu tiên thư mới nhất, bỏ qua/đánh dấu `body_attempted = TRUE` cho thư không tách được hoặc > 1 MB) lên Neon. Khi người dùng thao tác (`openMessage`, `load`, `loadOlder`, gửi thư), `cancelBackfill()` hủy ngay để không tranh khóa IMAP.
+- **Cache nội dung thư 2 tầng phía client (L1 RAM + L2 IndexedDB):**
   - **L1:** `messageBodyCache` (LRU tối đa `30` thư trong RAM, key `${folder}\0${uidValidity}\0${uid}`).
   - **L2:** IndexedDB `gaia-mail-bodies-v1` (tối đa `100` thư/tài khoản, TTL `deviceMaxAge = 7 ngày`), tách biệt hoàn toàn với `localStorage` để không tranh dung lượng của `pendingSent`.
-  - Sau khi `renderList()` xong `600` ms, `schedulePrefetch()` gọi `POST /api/prefetch` (1 lệnh IMAP duy nhất cho tối đa `5` thư đầu chưa có trong L1/L2, không tải thư khổng lồ nếu không tách được phần hiển thị, **không** gắn cờ `\Seen`).
-  - Khi người dùng mở thư trúng L1/L2 mà thư đó đang chưa đọc (`!previewRow.seen`), client mở ngay lập tức và gọi `POST /api/seen` ở nền để đánh dấu `\Seen`.
+  - Khi người dùng mở thư trúng L1/L2 (hoặc đọc từ Neon qua `GET /api/message?id=<id>`) mà thư đó đang chưa đọc (`!previewRow.seen` hoặc `needsImapSeen`), client mở ngay lập tức và gọi `POST /api/seen` ở nền để đánh dấu `\Seen`.
   - `detachableParts` trong `server.js` tách các phần không phải `text/*` / `message/*` / `cid:` inline image (kể cả PDF/ảnh đính kèm có `disposition: 'inline'` không có `file.id`) để tránh tải lại `source: true`.
 - **Timeout tương thích iOS Safari:**
   - Mọi `AbortController` có timeout (`load`, `loadOlder`, `openMessage`) phải gắn cờ `timedOut = true` trước khi `abort()`, tránh việc iOS Safari ném `AbortError` làm mất thông báo lỗi và kẹt UI ở trạng thái `"Đang tải..."`.
