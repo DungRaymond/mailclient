@@ -5,6 +5,7 @@ const { simpleParser } = require('mailparser');
 const nodemailer = require('nodemailer');
 const sanitizeHtml = require('./generated/sanitize-html.cjs');
 const crypto = require('crypto');
+const { pipeline } = require('stream/promises');
 const db = require('./db');
 
 const HOST = process.env.MAIL_HOST || 'mail.gaiacosmetics.vn';
@@ -455,33 +456,54 @@ function checkUidValidity(mailbox, expected) {
 
 const messageEnvelope = { uid: true, flags: true, envelope: true };
 const messagePreviewBytes = 256 * 1024;
-const maxDisplayPartBytes = 1024 * 1024;
-const inlineImage = /^data:image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/]+={0,2}$/i;
+const maxBackfillPartBytes = 2 * 1024 * 1024;
+const maxInteractivePartBytes = 12 * 1024 * 1024;
+const MAX_ATTACHMENT_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+const BASE64_DATA_URI_RE = /\[?data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[^,\s\]]*)?;base64,[A-Za-z0-9+/=\r\n]+\]?/gi;
+const CSS_DATA_URI_RE = /url\(\s*['"]?data:[^)]+\)/gi;
+
+function stripDataStyle(attribs) {
+  if (typeof attribs?.style === 'string' && /data:/i.test(attribs.style)) {
+    attribs.style = attribs.style.replace(CSS_DATA_URI_RE, 'none');
+  }
+  return attribs;
+}
+
 const mailHtmlOptions = {
   allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img', 'font'],
   allowedAttributes: {
     a: ['href', 'name', 'target', 'rel'],
-    img: ['src', 'alt', 'width', 'height'],
+    img: ['src', 'alt', 'width', 'height', 'loading', 'decoding'],
+    span: ['class'],
     '*': ['style'],
   },
+  allowedClasses: {
+    span: ['img-placeholder'],
+  },
   allowedSchemes: ['http', 'https', 'mailto'],
-  allowedSchemesByTag: { img: ['https', 'data'] },
+  allowedSchemesByTag: { img: ['https'] },
   transformTags: {
     a: (tagName, attribs) => ({
       tagName,
-      attribs: { ...attribs, target: '_blank', rel: 'noopener noreferrer' },
+      attribs: { ...stripDataStyle(attribs), target: '_blank', rel: 'noopener noreferrer' },
     }),
-    img: (tagName, attribs) => {
-      const source = attribs.src?.trim();
+    img: (_tagName, attribs) => {
+      const cleaned = stripDataStyle({ ...attribs });
+      const source = cleaned.src?.trim();
       if (source && /^(?:https?:)?\/\//i.test(source)) {
-        attribs.src = /^\/\//.test(source) ? `https:${source}` : source.replace(/^http:/i, 'https:');
-      } else if (source && inlineImage.test(source)) {
-        attribs.src = source;
-      } else {
-        delete attribs.src;
+        cleaned.src = /^\/\//.test(source) ? `https:${source}` : source.replace(/^http:/i, 'https:');
+        cleaned.loading = 'lazy';
+        cleaned.decoding = 'async';
+        return { tagName: 'img', attribs: cleaned };
       }
-      return { tagName, attribs };
+      const alt = typeof cleaned.alt === 'string' ? cleaned.alt.trim().slice(0, 120) : '';
+      return {
+        tagName: 'span',
+        attribs: { class: 'img-placeholder' },
+        text: alt ? `[Ảnh: ${alt}]` : '[Khung ảnh]',
+      };
     },
+    '*': (tagName, attribs) => ({ tagName, attribs: stripDataStyle(attribs) }),
   },
 };
 
@@ -767,7 +789,7 @@ async function syncBodiesBatch(rawFolder, uidValidity, limit = SYNC_BODY_BATCH_S
           break;
         }
         const content = await readMessageContent(c, msg.uid, msg, { allowFullFallback: false });
-        if (content?.source) items.push({ uid: msg.uid, content });
+        if (content?.source || content?.emptyBody) items.push({ uid: msg.uid, content });
         else skipped.push(msg.uid);
       }
       if (!budgetExceeded) {
@@ -926,6 +948,9 @@ app.get('/api/list', wrap(async req => {
       const tSync = perfNow();
       await syncFolderFromImap(normalizedFolder);
       meta = await safeDb('getFolderMetaAfterSync', () => db.getFolderMeta(cacheId, normalizedFolder));
+      if (refresh && meta?.uidValidity) {
+        await safeDb('resetUncachedBodyAttempts', () => db.resetUncachedBodyAttempts(cacheId, normalizedFolder, meta.uidValidity));
+      }
       timing.syncMs = elapsedMs(tSync);
     }
 
@@ -1003,22 +1028,80 @@ app.get('/api/list', wrap(async req => {
   return { ...imapList, _timing: timing };
 }));
 
-function detachableParts(structure) {
-  if (structure?.type !== 'multipart/mixed' || !structure.childNodes || structure.childNodes.length < 2) return null;
-  const [display, ...files] = structure.childNodes;
-  if (!/^[1-9]\d*(?:\.[1-9]\d*)*$/.test(display.part || '') ||
-      !['text/plain', 'text/html', 'multipart/alternative', 'multipart/related'].includes(display.type) ||
-      display.disposition === 'attachment' ||
-      (display.size != null && display.size > maxDisplayPartBytes) ||
-      files.some(file => file.id || file.childNodes?.length || file.type?.startsWith('message/') ||
-        (file.disposition !== 'attachment' && (typeof file.type !== 'string' || file.type.startsWith('text/'))))) return null;
-  return { display, files };
+const validMimePart = part => /^[1-9]\d*(?:\.[1-9]\d*)*$/.test(String(part || ''));
+
+function extractNodeFilename(node) {
+  const raw = node?.dispositionParameters?.filename || node?.parameters?.name || '';
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function inspectBodyStructure(structure) {
+  if (!structure || typeof structure !== 'object') return null;
+  let htmlPart = null;
+  let textPart = null;
+  const attachments = [];
+  const allParts = new Map();
+
+  function walk(node, isRoot) {
+    if (!node || typeof node !== 'object') return;
+    const type = String(node.type || '').toLowerCase();
+    const disp = String(node.disposition || '').toLowerCase();
+    const filename = extractNodeFilename(node);
+    const part = validMimePart(node.part) ? String(node.part) : null;
+    const size = Number.isFinite(node.size) ? node.size : null;
+
+    if (type.startsWith('multipart/')) {
+      for (const child of node.childNodes || []) walk(child, false);
+      return;
+    }
+
+    if (type === 'message/rfc822') {
+      const entry = { part, filename: filename || 'message.eml', type, size };
+      attachments.push(entry);
+      if (part) allParts.set(part, entry);
+      return;
+    }
+
+    if ((type === 'text/html' || type === 'text/plain') && disp !== 'attachment' && !filename && !node.id) {
+      const candidate = { part, type, size, isSinglePart: isRoot && !node.childNodes?.length };
+      if (type === 'text/html' && !htmlPart) htmlPart = candidate;
+      else if (type === 'text/plain' && !textPart) textPart = candidate;
+      return;
+    }
+
+    const isSignature = type === 'application/pgp-signature' || type === 'application/pkcs7-signature';
+    if (isSignature && disp !== 'attachment' && !filename) return;
+
+    const isSmallCidInline = Boolean(node.id) && disp !== 'attachment' && !filename && size != null && size < 15_000;
+    if (isSmallCidInline) return;
+
+    if (filename || disp === 'attachment' || (!type.startsWith('text/') && !node.id)) {
+      const entry = {
+        part,
+        filename: filename || 'tệp',
+        type: type || 'application/octet-stream',
+        size,
+      };
+      attachments.push(entry);
+      if (part) allParts.set(part, entry);
+    }
+  }
+
+  walk(structure, true);
+  return { htmlPart, textPart, attachments, allParts };
+}
+
+function buildMimePartSource(mime, body) {
+  const headers = Buffer.from(mime.toString('latin1').trimEnd(), 'latin1');
+  return Buffer.concat([Buffer.from('MIME-Version: 1.0\r\n'), headers, Buffer.from('\r\n\r\n'), body]);
 }
 
 async function readMessageContent(client, uid, message, { allowFullFallback = true } = {}) {
+  const inspected = inspectBodyStructure(message.bodyStructure);
   if (message.source && (message.source.length === message.size || message.source.length < messagePreviewBytes)) {
     return {
       source: message.source,
+      structuredAttachments: inspected ? inspected.attachments : null,
       fetchMode: 'preview',
       imapBodyMs: 0,
       rawBytes: message.source.length,
@@ -1026,33 +1109,63 @@ async function readMessageContent(client, uid, message, { allowFullFallback = tr
     };
   }
 
-  const parts = detachableParts(message.bodyStructure);
-  if (parts && message.envelope) {
-    const part = parts.display.part;
-    const header = `${part}.mime`;
-    const tBody = perfNow();
-    const result = await client.fetchOne(uid, {
-      bodyParts: [header, { key: part, start: 0, maxLength: maxDisplayPartBytes + 1 }],
-    }, { uid: true });
-    const imapBodyMs = elapsedMs(tBody);
-    const mime = result?.bodyParts?.get(header);
-    const body = result?.bodyParts?.get(part);
-    if (mime?.length && body && body.length <= maxDisplayPartBytes) {
-      // Parse the display part with its original MIME headers, including the
-      // charset and any nested inline images, without fetching separate files.
-      const headers = Buffer.from(mime.toString('latin1').trimEnd(), 'latin1');
-      const source = Buffer.concat([
-        Buffer.from('MIME-Version: 1.0\r\n'), headers, Buffer.from('\r\n\r\n'), body,
-      ]);
-      return {
-        source,
-        envelope: message.envelope,
-        attachments: parts.files.map(file => file.dispositionParameters?.filename || file.parameters?.name || 'tệp'),
-        fetchMode: 'detachable',
-        imapBodyMs,
-        rawBytes: source.length,
-        messageSize: message.size || null,
-      };
+  if (inspected && message.envelope && !inspected.htmlPart && !inspected.textPart && inspected.attachments.length > 0) {
+    return {
+      emptyBody: true,
+      envelope: message.envelope,
+      structuredAttachments: inspected.attachments,
+      fetchMode: 'attachments_only',
+      imapBodyMs: 0,
+      rawBytes: 0,
+      messageSize: message.size || null,
+    };
+  }
+
+  const primary = inspected && (inspected.htmlPart || inspected.textPart);
+  if (inspected && message.envelope && primary) {
+    const partCap = allowFullFallback ? maxInteractivePartBytes : maxBackfillPartBytes;
+    if (primary.size != null && primary.size > partCap && !allowFullFallback) {
+      return null;
+    }
+    if (!primary.isSinglePart && primary.part && (primary.size == null || primary.size <= partCap)) {
+      const header = `${primary.part}.mime`;
+      const bodyParts = [header, { key: primary.part, start: 0, maxLength: partCap + 1 }];
+      const extraText = primary === inspected.htmlPart &&
+        inspected.textPart &&
+        !inspected.textPart.isSinglePart &&
+        inspected.textPart.part &&
+        (inspected.textPart.size == null || inspected.textPart.size <= 256 * 1024)
+        ? inspected.textPart
+        : null;
+      if (extraText) {
+        bodyParts.push(`${extraText.part}.mime`, { key: extraText.part, start: 0, maxLength: 256 * 1024 + 1 });
+      }
+      const tBody = perfNow();
+      const result = await client.fetchOne(uid, { bodyParts }, { uid: true });
+      const imapBodyMs = elapsedMs(tBody);
+      const mime = result?.bodyParts?.get(header);
+      const body = result?.bodyParts?.get(primary.part);
+      if (mime?.length && body && body.length <= partCap) {
+        const source = buildMimePartSource(mime, body);
+        let plainSource = null;
+        if (extraText) {
+          const tMime = result?.bodyParts?.get(`${extraText.part}.mime`);
+          const tBodyBuf = result?.bodyParts?.get(extraText.part);
+          if (tMime?.length && tBodyBuf && tBodyBuf.length <= 256 * 1024) {
+            plainSource = buildMimePartSource(tMime, tBodyBuf);
+          }
+        }
+        return {
+          source,
+          plainSource,
+          envelope: message.envelope,
+          structuredAttachments: inspected.attachments,
+          fetchMode: 'body_part',
+          imapBodyMs,
+          rawBytes: source.length,
+          messageSize: message.size || null,
+        };
+      }
     }
   }
   if (!allowFullFallback) return null;
@@ -1060,6 +1173,7 @@ async function readMessageContent(client, uid, message, { allowFullFallback = tr
   const full = await client.fetchOne(uid, { source: true }, { uid: true });
   return {
     source: full?.source,
+    structuredAttachments: inspected ? inspected.attachments : null,
     fetchMode: 'full_source',
     imapBodyMs: elapsedMs(tFull),
     rawBytes: full?.source?.length || 0,
@@ -1067,17 +1181,48 @@ async function readMessageContent(client, uid, message, { allowFullFallback = tr
   };
 }
 
+function stripBase64FromText(text) {
+  return String(text || '').replace(BASE64_DATA_URI_RE, '[Khung ảnh]');
+}
+
 async function parseSanitizedMessage(content) {
+  const envelope = content.envelope;
+  if (content.emptyBody) {
+    return {
+      from: envelope ? fmtAddr(envelope.from) : '',
+      to: envelope ? fmtAddr(envelope.to) : '',
+      subject: (envelope ? envelope.subject : '') || '',
+      date: (envelope ? envelope.date : null) || null,
+      html: null,
+      text: '',
+      attachments: Array.isArray(content.structuredAttachments) ? content.structuredAttachments : [],
+    };
+  }
   const p = await simpleParser(content.source);
   const html = p.html ? sanitizeHtml(p.html, mailHtmlOptions) : null;
-  const envelope = content.envelope;
+  let plainText = p.text || '';
+  if (content.plainSource) {
+    try {
+      const pp = await simpleParser(content.plainSource);
+      if (pp.text) plainText = pp.text;
+    } catch { /* fallback to primary parsed text */ }
+  }
+  const attachments = Array.isArray(content.structuredAttachments)
+    ? content.structuredAttachments
+    : (p.attachments || []).map(a => ({
+      part: null,
+      filename: a.filename || 'tệp',
+      type: a.contentType || 'application/octet-stream',
+      size: Number.isFinite(a.size) ? a.size : null,
+    }));
   return {
     from: envelope ? fmtAddr(envelope.from) : p.from?.text || '',
     to: envelope ? fmtAddr(envelope.to) : p.to?.text || '',
     subject: (envelope ? envelope.subject : p.subject) || '',
     date: (envelope ? envelope.date : p.date) || null,
-    html, text: p.text || '',
-    attachments: (p.attachments || []).map(a => a.filename || 'tệp').concat(content.attachments || []),
+    html,
+    text: stripBase64FromText(plainText),
+    attachments,
   };
 }
 
@@ -1175,7 +1320,7 @@ app.get('/api/message', wrap(async req => {
       }, { uid: true });
       timing.imapPreviewMs = elapsedMs(tPreview);
       if (msg) fetchedContent = await readMessageContent(c, uid, msg);
-      if (!fetchedContent?.source) {
+      if (!fetchedContent || (!fetchedContent.source && !fetchedContent.emptyBody)) {
         const error = new Error('Message not found');
         error.code = 'MESSAGE_NOT_FOUND';
         throw error;
@@ -1207,6 +1352,137 @@ app.get('/api/message', wrap(async req => {
   }
   return { ...parsed, _timing: timing };
 }));
+
+function safeAttachmentFilename(raw) {
+  const base = String(raw || '').split(/[\\/]/).pop().replace(/[\r\n\0"]/g, '_').trim();
+  return base || 'tep-dinh-kem';
+}
+
+function safeAttachmentContentType(rawType) {
+  const type = String(rawType || '').toLowerCase().split(';')[0].trim();
+  const unsafe = new Set([
+    'text/html',
+    'application/xhtml+xml',
+    'image/svg+xml',
+    'text/javascript',
+    'application/javascript',
+    'application/x-javascript',
+  ]);
+  if (!type || unsafe.has(type) || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(type)) {
+    return 'application/octet-stream';
+  }
+  return type;
+}
+
+app.get('/api/attachment', async (req, res) => {
+  try {
+    const dbId = parseDbId(req.query.id);
+    if (req.query.id !== undefined && !dbId) {
+      return res.status(400).json({ error: 'ID thư không hợp lệ' });
+    }
+    const requestedPart = req.query.part !== undefined ? String(req.query.part).trim() : '';
+    const requestedName = req.query.name !== undefined ? String(req.query.name).trim() : '';
+    if (requestedPart && !validMimePart(requestedPart)) {
+      return res.status(400).json({ error: 'Phần tệp đính kèm không hợp lệ' });
+    }
+    if (requestedName && (requestedName.length > 255 || /[\r\n\0]/.test(requestedName))) {
+      return res.status(400).json({ error: 'Tên tệp đính kèm không hợp lệ' });
+    }
+    if (!requestedPart && !requestedName) {
+      return res.status(400).json({ error: 'Thiếu thông tin tệp đính kèm' });
+    }
+
+    let normalizedFolder = '';
+    let uid = null;
+    let expectedValidity = req.query.uidValidity;
+    if (dbId && useDb()) {
+      const row = await safeDb('getAttachmentMessageById', () => db.getMessageById(cacheId, dbId));
+      if (!row) return res.status(404).json({ error: 'Không tìm thấy thư.' });
+      normalizedFolder = folderKey(row.folder);
+      uid = row.uid;
+      expectedValidity = row.uidValidity;
+    } else {
+      const folder = typeof req.query.folder === 'string' ? req.query.folder.trim() : '';
+      uid = parseUid(req.query.uid);
+      if (!folder) return res.status(400).json({ error: 'Thư mục không hợp lệ' });
+      if (!uid) return res.status(400).json({ error: 'UID không hợp lệ' });
+      normalizedFolder = folderKey(folder);
+    }
+
+    await withImap(async c => {
+      const lock = await c.getMailboxLock(normalizedFolder, { acquireTimeout: MAILBOX_LOCK_TIMEOUT });
+      try {
+        checkUidValidity(c.mailbox, expectedValidity);
+        const msg = await c.fetchOne(uid, { bodyStructure: true }, { uid: true });
+        if (!msg?.bodyStructure) {
+          const err = new Error('Message not found');
+          err.code = 'MESSAGE_NOT_FOUND';
+          throw err;
+        }
+        const inspected = inspectBodyStructure(msg.bodyStructure);
+        let entry = requestedPart ? inspected?.allParts.get(requestedPart) : null;
+        if (!entry && requestedName && inspected) {
+          entry = inspected.attachments.find(a => a.part && a.filename === requestedName) || null;
+        }
+        if (!entry?.part) {
+          const err = new Error('Attachment not found');
+          err.code = 'ATTACHMENT_NOT_FOUND';
+          throw err;
+        }
+        if (entry.size != null && entry.size > MAX_ATTACHMENT_DOWNLOAD_BYTES) {
+          const err = new Error('Attachment too large');
+          err.code = 'ATTACHMENT_TOO_LARGE';
+          throw err;
+        }
+        const dl = await c.download(uid, entry.part, {
+          uid: true,
+          chunkSize: 512 * 1024,
+          maxBytes: MAX_ATTACHMENT_DOWNLOAD_BYTES,
+        });
+        if (!dl?.content) {
+          const err = new Error('Attachment not found');
+          err.code = 'ATTACHMENT_NOT_FOUND';
+          throw err;
+        }
+
+        const filename = safeAttachmentFilename(entry.filename || requestedName || dl.meta?.filename);
+        const asciiFallback = filename.replace(/[^\x20-\x7E]/g, '_') || 'attachment';
+        const contentType = safeAttachmentContentType(entry.type || dl.meta?.contentType);
+        res.set('Content-Type', contentType);
+        res.set('Content-Disposition', `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`);
+        res.set('X-Content-Type-Options', 'nosniff');
+        res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+        if (typeof res.on === 'function') {
+          res.on('close', () => {
+            if (!res.writableEnded && typeof dl.content.destroy === 'function') dl.content.destroy();
+          });
+        }
+        await pipeline(dl.content, res);
+      } finally {
+        lock.release();
+      }
+    }, { retry: false });
+  } catch (error) {
+    if (res.headersSent) {
+      if (typeof res.end === 'function') res.end();
+      return;
+    }
+    if (error.code === 'MAILBOX_CHANGED') {
+      return res.status(409).json({ error: 'Hộp thư đã thay đổi. Hãy làm mới danh sách.' });
+    }
+    if (error.code === 'MESSAGE_NOT_FOUND' || error.code === 'ATTACHMENT_NOT_FOUND') {
+      return res.status(404).json({ error: 'Không tìm thấy tệp đính kèm.' });
+    }
+    if (error.code === 'ATTACHMENT_TOO_LARGE') {
+      return res.status(413).json({ error: 'Tệp đính kèm vượt quá giới hạn tải 20 MB.' });
+    }
+    if (['ETIMEOUT', 'ETIMEDOUT', 'CONNECT_TIMEOUT', 'GREETING_TIMEOUT', 'LockTimeout'].includes(error.code)) {
+      return res.status(504).json({ error: 'Máy chủ thư phản hồi quá chậm. Hãy thử lại.' });
+    }
+    console.error('Attachment download failed:', { code: error?.code, message: error?.message });
+    res.status(400).json({ error: 'Không tải được tệp đính kèm.' });
+  }
+});
 
 app.post('/api/seen', wrap(async req => {
   const folder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : '';

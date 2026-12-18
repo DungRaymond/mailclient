@@ -4,7 +4,7 @@ const { neon } = require('@neondatabase/serverless');
 
 const DB_URL = process.env.DATABASE_URL || process.env.POSTGRES_URL || '';
 const sql = DB_URL ? neon(DB_URL) : null;
-const MAX_DB_BODY_BYTES = 1_000_000;
+const MAX_DB_BODY_BYTES = 1_500_000;
 
 let schemaPromise = null;
 
@@ -399,8 +399,10 @@ async function getMessageById(accountId, id) {
 
 async function saveMessageBody(accountId, folder, uidValidity, uid, message, { seen = false } = {}) {
   if (!sql || !accountId || !folder || !uidValidity || !uid || !message) return false;
-  const size = (message.html?.length || 0) + (message.text?.length || 0);
-  if (size > MAX_DB_BODY_BYTES) return false;
+  const rawText = String(message.text || '');
+  const size = (message.html?.length || 0) + rawText.length;
+  const htmlToSave = size > MAX_DB_BODY_BYTES ? null : (message.html ?? null);
+  const textToSave = size > MAX_DB_BODY_BYTES ? rawText.slice(0, MAX_DB_BODY_BYTES) : rawText;
   await ensureSchema();
   const sentAt = message.date ? new Date(message.date) : null;
   await sql.query(
@@ -431,8 +433,8 @@ async function saveMessageBody(accountId, folder, uidValidity, uid, message, { s
       String(message.to || ''),
       String(message.subject || ''),
       sentAt && Number.isFinite(sentAt.getTime()) ? sentAt.toISOString() : null,
-      message.html ?? null,
-      String(message.text || ''),
+      htmlToSave,
+      textToSave,
       JSON.stringify(Array.isArray(message.attachments) ? message.attachments : []),
     ],
   );
@@ -500,6 +502,17 @@ async function markBodiesAttempted(accountId, folder, uidValidity, uids) {
   );
 }
 
+async function resetUncachedBodyAttempts(accountId, folder, uidValidity) {
+  if (!sql || !accountId || !folder || !uidValidity) return;
+  await ensureSchema();
+  await sql.query(
+    `UPDATE mail_messages SET body_attempted = FALSE, updated_at = NOW()
+     WHERE account_id = $1 AND folder = $2 AND uid_validity = $3
+       AND body_cached = FALSE AND body_attempted = TRUE`,
+    [accountId, folder, uidValidity],
+  );
+}
+
 module.exports = {
   isEnabled,
   ensureSchema,
@@ -519,6 +532,7 @@ module.exports = {
   getUncachedBodyUids,
   countUncachedBodies,
   markBodiesAttempted,
+  resetUncachedBodyAttempts,
   markSeen,
   deleteMessage,
 };

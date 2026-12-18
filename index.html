@@ -65,6 +65,12 @@ h1,h2{font-weight:700;line-height:1.2;margin:0}
 .attachments summary{color:var(--ink);cursor:pointer;font-weight:700;line-height:1.65;min-height:32px;padding:4px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .attachment-list{max-height:7rem;overflow:auto;overflow-wrap:anywhere;word-break:break-word;margin:4px 0 0;padding:4px 8px 4px 28px;border-left:2px solid var(--ink)}
 .attachment-list li{overflow-wrap:anywhere;word-break:break-word}
+.attachments-bar{border:1px solid var(--ink);border-radius:2px;background:var(--paper-alt);padding:8px 12px}
+.attachments-bar summary{cursor:pointer;font-weight:700;color:var(--ink)}
+.attachments-bar ul{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:6px;max-height:11rem;overflow:auto}
+.attachment-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 8px;background:var(--paper);border:1px solid var(--line);border-radius:2px;font-size:14px}
+.attachment-name{min-width:0;overflow-wrap:anywhere}
+.attachment-dl{flex:none;display:inline-flex;align-items:center;min-height:32px;padding:0 12px;text-decoration:none;font-size:13px}
 #dlg{background:var(--paper);color:var(--ink);border:2px solid var(--ink);border-radius:2px;width:560px;max-width:94vw;padding:25px}
 #dlg::backdrop{background:rgba(26,26,26,.35)}
 #dlg form{display:grid;gap:12px}
@@ -295,6 +301,8 @@ function formatPerfLine(entry) {
     if (typeof s.imapSeenMs === 'number' && s.imapSeenMs > 0) serverParts.push(`seen=${s.imapSeenMs}ms`);
     if (typeof s.imapListMs === 'number') serverParts.push(`imapList=${s.imapListMs}ms`);
     if (typeof s.parseMs === 'number') serverParts.push(`parse=${s.parseMs}ms`);
+    if (typeof s.htmlBytes === 'number') serverParts.push(`html=${s.htmlBytes}B`);
+    if (typeof s.textBytes === 'number') serverParts.push(`text=${s.textBytes}B`);
     if (typeof s.dbSaveMs === 'number') serverParts.push(`dbSave=${s.dbSaveMs}ms`);
   }
   const lines = [head];
@@ -1478,8 +1486,62 @@ function applySearchFilter(next) {
   load();
 }
 
-function renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message) {
-  cur = { ...message, uid: selectedUid, folder: selectedFolder, uidValidity };
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.ceil(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function buildAttachmentBar(selectedFolder, selectedUid, uidValidity, dbId, attachments) {
+  const details = document.createElement('details');
+  details.className = 'attachments-bar';
+  const summary = document.createElement('summary');
+  summary.textContent = `Đính kèm (${attachments.length}) — chọn để tải về thiết bị`;
+  const list = document.createElement('ul');
+  const useId = Number.isSafeInteger(dbId) && dbId > 0;
+
+  for (const rawItem of attachments) {
+    const item = typeof rawItem === 'string'
+      ? { part: null, filename: rawItem, size: null }
+      : {
+        part: rawItem?.part || null,
+        filename: rawItem?.filename || 'tệp',
+        size: Number.isFinite(rawItem?.size) ? rawItem.size : null,
+      };
+    const li = document.createElement('li');
+    li.className = 'attachment-item';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'attachment-name';
+    const sizeText = item.size != null ? ` (${formatFileSize(item.size)})` : '';
+    nameSpan.textContent = `${item.filename}${sizeText}`;
+
+    const link = document.createElement('a');
+    link.className = 'btn ghost attachment-dl';
+    const query = new URLSearchParams();
+    if (useId) {
+      query.set('id', String(dbId));
+    } else {
+      query.set('folder', selectedFolder);
+      query.set('uid', String(selectedUid));
+      if (uidValidity) query.set('uidValidity', uidValidity);
+    }
+    if (item.part) query.set('part', item.part);
+    else query.set('name', item.filename);
+    link.href = `/api/attachment?${query}`;
+    link.setAttribute('download', item.filename);
+    link.textContent = 'Tải về';
+    link.onclick = () => cancelBackfill();
+
+    li.append(nameSpan, link);
+    list.append(li);
+  }
+  details.append(summary, list);
+  return details;
+}
+
+function renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message, dbId = null) {
+  cur = { ...message, id: dbId, uid: selectedUid, folder: selectedFolder, uidValidity };
   const markSeen = row => row.uid === selectedUid ? { ...row, seen: true } : row;
   if (activeList) activeList.items = activeList.items.map(markSeen);
   const key = listCacheKey(selectedFolder);
@@ -1493,13 +1555,14 @@ function renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message) 
   selectedRow?.classList.remove('new');
   selectedRow?.classList.add('on');
   $('#read').querySelector('.reader-state')?.remove();
+  $('#read').querySelector('.attachments-bar')?.remove();
   const body = message.html || `<pre style="white-space:pre-wrap;font-family:inherit">${esc(message.text || '')}</pre>`;
   const imageHint = /<img\b[^>]*\bsrc="https:/i.test(message.html || '')
     ? '<p class="meta">Nếu ảnh bên ngoài không hiện, nguồn ảnh có thể yêu cầu đăng nhập hoặc không cho phép nhúng.</p>' : '';
-  const attachmentNames = message.attachments.map(name => `<li>${esc(name)}</li>`).join('');
-  const attachmentBlock = message.attachments.length
-    ? `<details class="attachments"><summary>Đính kèm (${message.attachments.length})</summary><ul class="attachment-list">${attachmentNames}</ul></details>`
-    : '';
+  const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+  if (attachments.length) {
+    $('#read').append(buildAttachmentBar(selectedFolder, selectedUid, uidValidity, dbId, attachments));
+  }
   $('#read').insertAdjacentHTML('beforeend', '<iframe title="Nội dung thư" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>');
   $('#read iframe').srcdoc = `<!doctype html><html lang="vi"><head><meta charset="utf-8">
       <meta name="referrer" content="no-referrer">
@@ -1514,17 +1577,16 @@ function renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message) 
         h1{font-size:clamp(22px,4vw,30px)}
         .byline,.meta{color:var(--ink-soft);font-size:.92rem;line-height:1.6;overflow-wrap:anywhere}
         .meta b{color:var(--ink)}
-        .attachments{margin-top:.6rem}.attachments summary{color:var(--ink);cursor:pointer;font-weight:700}
-        .attachment-list{padding-left:22px;overflow-wrap:anywhere}
         .message-body{overflow-wrap:anywhere;word-break:break-word}
-        .message-body img{max-width:100%;height:auto}
+        .message-body img{max-width:100%;height:auto;min-width:40px;min-height:32px;border:1px dashed var(--ink-soft);background:var(--paper-alt)}
+        .img-placeholder{display:inline-flex;align-items:center;justify-content:center;min-width:120px;min-height:44px;padding:6px 12px;margin:4px 2px;border:1px dashed var(--ink-soft);border-radius:2px;background:var(--paper-alt);color:var(--ink-soft);font-size:.85rem;line-height:1.3;vertical-align:middle}
         blockquote{margin:1.5rem 0;padding-left:1.25rem;border-left:4px solid var(--ink);font-style:italic}
         mark{background:var(--highlight);color:var(--ink)}
         a{color:var(--ink);text-decoration:underline}
         @media(max-width:600px){article{padding:1.1rem 1rem 2rem}body{font-size:1rem}}
       </style>
       </head><body><article><header><h1>${esc(message.subject || '(Không có tiêu đề)')}</h1>
-      <div class="meta"><div><b>Từ:</b> ${esc(message.from)}</div><div><b>Đến:</b> ${esc(message.to)}</div><div>${esc(fmt(message.date))}</div>${attachmentBlock}</div>
+      <div class="meta"><div><b>Từ:</b> ${esc(message.from)}</div><div><b>Đến:</b> ${esc(message.to)}</div><div>${esc(fmt(message.date))}</div></div>
       ${imageHint}</header><main class="message-body">${body}</main></article></body></html>`;
   $('#rp').disabled = false;
   $('#dl').disabled = Boolean(deletingMessage);
@@ -1575,7 +1637,7 @@ async function openMessage(selectedUid) {
     clearTimeout(timeout);
     rememberMessageBody(cacheKey, cachedMessage);
     const tRender = nowMs();
-    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, cachedMessage);
+    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, cachedMessage, dbId);
     const renderMs = Math.round(nowMs() - tRender);
     recordPerfLog({
       kind: 'message',
@@ -1602,7 +1664,7 @@ async function openMessage(selectedUid) {
       clearTimeout(timeout);
       rememberMessageBody(cacheKey, l2Message);
       const tRender = nowMs();
-      renderOpenedMessage(selectedFolder, selectedUid, uidValidity, l2Message);
+      renderOpenedMessage(selectedFolder, selectedUid, uidValidity, l2Message, dbId);
       const renderMs = Math.round(nowMs() - tRender);
       recordPerfLog({
         kind: 'message',
@@ -1642,7 +1704,7 @@ async function openMessage(selectedUid) {
     if (cacheKey) rememberMessageBody(cacheKey, message);
     if (l2Key) idbPutBody({ key: l2Key, cacheId: currentCacheId, folder: selectedFolder, message });
     const tRender = nowMs();
-    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message);
+    renderOpenedMessage(selectedFolder, selectedUid, uidValidity, message, dbId);
     const renderMs = Math.round(nowMs() - tRender);
     recordPerfLog({
       kind: 'message',
